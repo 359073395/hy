@@ -1,0 +1,23 @@
+name: Tikivo app 125
+on:
+  push:
+    paths:
+      - 'apps/tikivo-dashboard/**'
+      - 'tests/tikivo-dashboard/**'
+      - '.github/workflows/tikivo-dashboard.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  market:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check dashboard data and authentication
+        run: |
+          python3 -m venv /tmp/tikivo-venv
+          /tmp/tikivo-venv/bin/pip install -r apps/tikivo-dashboard/requirements.txt
+          /tmp/tikivo-venv/bin/python tests/tikivo-dashboard/test_dashboard.py
+      - name: Install, update and bind a test domain from menu 11
+        run: sudo env GITHUB_ACTIONS=true bash tests/tikivo-dashboard/market-smoke.sh

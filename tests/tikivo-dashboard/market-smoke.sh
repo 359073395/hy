@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Isolated Linux CI runner only. Exercise the actual menu with Docker and HTTPS.
+set -euo pipefail
+repo=$(pwd)
+[[ "$(id -u)" = 0 && "${GITHUB_ACTIONS:-}" = true ]] || { echo "Requires an isolated GitHub Actions runner"; exit 1; }
+app="$repo/apps/tikivo-dashboard"
+python3 "$app/package.py"
+git diff --exit-code -- harvey.sh cn/harvey.sh
+bash -n "$app/manager.sh"
+for entry in harvey.sh cn/harvey.sh; do
+    bash -n "$entry"
+    grep -q '11) linux_panel' "$entry"
+    grep -q '125. .*Tikivo 经营仪表盘' "$entry"
+done
+mkdir -p /home/web/{conf.d,certs} "$HOME/apps/.git"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=tikivo.test -addext subjectAltName=DNS:tikivo.test -keyout /home/web/certs/tikivo.test_key.pem -out /home/web/certs/tikivo.test_cert.pem 2>/dev/null
+docker run -d --name nginx --network host -v /home/web/conf.d:/etc/nginx/conf.d:ro -v /home/web/certs:/etc/nginx/certs:ro nginx:stable-alpine
+hy_raw_base="file://$repo"
+# Skip the unrelated third-party catalogue, base installation, terminal pauses and public ACME in CI.
+timeout(){ :; }; install(){ :; }; clear(){ :; }; break_end(){ :; }; install_docker(){ docker info >/dev/null; }
+add_yuming(){ read -r yuming; }; nginx_install_status(){ docker inspect nginx >/dev/null; }; install_ssltls(){ :; }
+harvey(){ exit 0; }
+source <(sed -n '/^add_app_id() {/,/^}/p' "$repo/harvey.sh")
+source <(sed -n '/^linux_panel() {/,/^}/p' "$repo/harvey.sh")
+market() (
+    set +u   # Harvey's interactive globals are optional.
+    set +e
+    linux_panel 125
+)
+market <<< $'1\n\n5\ntikivo.test\n7\n0\n0' > /tmp/tikivo-market-test.log 2>&1
+if ! grep -qx 125 /home/docker/appno.txt || ! grep -q '健康 healthy' /tmp/tikivo-market-test.log; then
+    sed -E '/首次登录密码/d' /tmp/tikivo-market-test.log | tail -80
+    exit 1
+fi
+https=(--noproxy '*' --resolve tikivo.test:443:127.0.0.1 --cacert /home/web/certs/tikivo.test_cert.pem)
+curl -fsS --retry 5 --retry-connrefused "${https[@]}" https://tikivo.test/login | grep -q '登录工作台'
+test "$(curl -sS "${https[@]}" -o /dev/null -w '%{http_code}' https://tikivo.test/api/dashboard)" = 401
+test "$(curl -sS "${https[@]}" -o /dev/null -w '%{http_code}' https://tikivo.test/)" = 302
+key_before=$(sha256sum /opt/tikivo-dashboard/data/key.json)
+market <<< $'2\n6\ntikivo.test\n0\n0' > /tmp/tikivo-update-test.log 2>&1
+test "$key_before" = "$(sha256sum /opt/tikivo-dashboard/data/key.json)"
+test ! -e /home/web/conf.d/tikivo.test.conf
+market <<< $'3\ny\n0\n0' > /tmp/tikivo-remove-test.log 2>&1
+test -s /opt/tikivo-dashboard/data/accounts.json
+! docker inspect tikivo-dashboard >/dev/null 2>&1
+! grep -qx 125 /home/docker/appno.txt

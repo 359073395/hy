@@ -1,0 +1,20 @@
+services:
+  dashboard:
+    image: tikivo-dashboard:${APP_RELEASE:?}
+    container_name: tikivo-dashboard
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${APP_PORT:-8792}:8080"
+    volumes:
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=3))['ok']"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
