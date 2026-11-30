@@ -38,8 +38,27 @@ https=(--noproxy '*' --resolve tikivo.test:443:127.0.0.1 --cacert /home/web/cert
 curl -fsS --retry 5 --retry-connrefused "${https[@]}" https://tikivo.test/login | grep -q '登录工作台'
 test "$(curl -sS "${https[@]}" -o /dev/null -w '%{http_code}' https://tikivo.test/api/dashboard)" = 401
 test "$(curl -sS "${https[@]}" -o /dev/null -w '%{http_code}' https://tikivo.test/)" = 302
+# Check the original login over HTTPS on both sides of the update.
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+sed -n 's/^首次登录密码 //p' /tmp/tikivo-market-test.log | tr -d '\r\n' > "$work/password"
+test -s "$work/password"
+verify_login() {
+    local csrf code
+    curl -fsS "${https[@]}" -c "$work/cookies" https://tikivo.test/login > "$work/login"
+    csrf=$(sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' "$work/login")
+    test -n "$csrf"
+    code=$(curl -sS "${https[@]}" -b "$work/cookies" -c "$work/cookies" -o /dev/null -w '%{http_code}' \
+        --data-urlencode "name=admin" --data-urlencode "password@$work/password" --data-urlencode "csrf=$csrf" https://tikivo.test/login)
+    test "$code" = 302
+    curl -fsS "${https[@]}" -b "$work/cookies" https://tikivo.test/api/dashboard | python3 -c 'import json,sys; assert "ads" in json.load(sys.stdin)'
+}
+verify_login
 key_before=$(sha256sum /opt/tikivo-dashboard/data/key.json)
-market <<< $'2\n6\ntikivo.test\n0\n0' > /tmp/tikivo-update-test.log 2>&1
+market <<< $'2\n0\n0' > /tmp/tikivo-update-test.log 2>&1
+verify_login
+market <<< $'6\ntikivo.test\n0\n0' > /tmp/tikivo-domain-remove-test.log 2>&1
 test "$key_before" = "$(sha256sum /opt/tikivo-dashboard/data/key.json)"
 test ! -e /home/web/conf.d/tikivo.test.conf
 market <<< $'3\ny\n0\n0' > /tmp/tikivo-remove-test.log 2>&1
