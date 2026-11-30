@@ -21,7 +21,7 @@ timeout(){ :; }; install(){ :; }; clear(){ :; }; break_end(){ :; }; install_dock
 add_yuming(){ read -r yuming; }; nginx_install_status(){ docker inspect nginx >/dev/null; }; install_ssltls(){ :; }
 harvey(){ exit 0; }
 source <(sed -n '/^add_app_id() {/,/^}/p' "$repo/harvey.sh")
-source <(sed -n '/^linux_panel() {/,/^}/p' "$repo/harvey.sh")
+source <(sed -n '/^linux_panel() {/,/^linux_work() {/ { /^linux_work() {/!p; }' "$repo/harvey.sh")
 market() (
     set +u   # Harvey's interactive globals are optional.
     set +e
