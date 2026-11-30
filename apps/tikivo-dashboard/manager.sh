@@ -14,7 +14,7 @@ tikivo_install_release() (
     fi
     [[ "$port" =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || { echo "端口无效"; return 1; }
     [ ! -L "$tikivo_dir/data" ] || return 1
-    install -d -m 0700 -o 10001 -g 10001 "$tikivo_dir/data"
+    command install -d -m 0700 -o 10001 -g 10001 "$tikivo_dir/data"
     stage=$(mktemp -d "$tikivo_dir/.install.XXXXXX")
     trap 'rm -f -- "$stage/compose.yaml" "$stage/.env" "$stage/manager.sh"; rmdir -- "$stage"' EXIT
     docker build -t "tikivo-dashboard:$release" "$source" || return 1

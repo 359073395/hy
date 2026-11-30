@@ -29,7 +29,9 @@ market() (
 )
 market <<< $'1\n\n5\ntikivo.test\n7\n0\n0' > /tmp/tikivo-market-test.log 2>&1
 if ! grep -qx 125 /home/docker/appno.txt || ! grep -q '健康 healthy' /tmp/tikivo-market-test.log; then
-    sed -E '/首次登录密码/d' /tmp/tikivo-market-test.log | tail -80
+    sed -E '/首次登录密码/d' /tmp/tikivo-market-test.log | sed '/^应用市场$/,$d'
+    docker ps -a
+    docker logs --tail 25 tikivo-dashboard 2>/dev/null || true
     exit 1
 fi
 https=(--noproxy '*' --resolve tikivo.test:443:127.0.0.1 --cacert /home/web/certs/tikivo.test_cert.pem)

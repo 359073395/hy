@@ -17080,7 +17080,7 @@ EOF
 		  ;;
 	  125|tikivo|tikivo-dashboard)
 		local app_id=125 tikivo_dir=/opt/tikivo-dashboard tikivo_port=8792 tikivo_choice tikivo_domain_name
-		local tikivo_digest="45ea406dedc5ac04b441b67e945bf7955bbc9d497c541e77bfd003a25cffd3ef"
+		local tikivo_digest="4a0ec7268810177f2ee425996b7a545ee3fd6761056463832778c21e4d0254fe"
 		tikivo_deploy() (
 			local port="$1" work result=1
 			work=$(mktemp -d) || return 1

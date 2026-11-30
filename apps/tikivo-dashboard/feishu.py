@@ -73,7 +73,7 @@ def ads(cfg, token):
     for start in range(1, rows+1, 300):
         end = min(start+299, rows)
         rng = f"{selected['sheet_id']}!A{start}:{col_name(cols)}{end}"
-        path = f"sheets/v2/spreadsheets/{sheet}/values/{quote(rng)}?dateTimeRenderOption=SerialNumber"
+        path = f"sheets/v2/spreadsheets/{sheet}/values/{quote(rng)}?valueRenderOption=ToString&dateTimeRenderOption=FormattedString"
         values = request(path, token)["data"]["valueRange"].get("values") or []
         matrix.extend(values)
         matrix.extend([[] for _ in range(end-start+1-len(values))])
