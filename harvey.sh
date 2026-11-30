@@ -1,5 +1,5 @@
 #!/bin/bash
-sh_v="4.5.3"
+sh_v="4.5.4"
 gl_hui='\e[37m'
 gl_hong='\033[31m'
 gl_lv='\033[32m'
@@ -13099,6 +13099,7 @@ while true; do
 	  echo -e "${gl_kjlan}122. ${color122}流量IP核爆引擎 ${gl_huang}★${gl_bai}"
 	  echo -e "${gl_kjlan}123. ${color123}TikTok知识系统 ${gl_huang}★${gl_bai}"
 	  echo -e "${gl_kjlan}124. ${color124}跑量众创跨境VPN系统 ${gl_huang}★${gl_bai}"
+	  echo -e "${gl_kjlan}125. ${color125}Tikivo 经营仪表盘 ${gl_huang}★${gl_bai}"
 	  echo -e "${gl_kjlan}-------------------------"
 	  echo -e "${gl_kjlan}第三方应用列表"
   	  echo -e "${gl_kjlan}想要让你的应用出现在这里？查看开发者指南: ${gl_huang}https://dev.kejilion.sh/${gl_bai}"
@@ -17075,6 +17076,76 @@ EOF
 				6) cbvpn_remove_domain ;;
 				7) cbvpn_run --status ;;
 				8) cbvpn_run --logs ;;
+				0) break ;;
+				*) echo "无效选项" ;;
+			esac
+			break_end
+		done
+		  ;;
+	  125|tikivo|tikivo-dashboard)
+		local app_id=125 tikivo_dir=/opt/tikivo-dashboard tikivo_port=8792 tikivo_choice tikivo_domain_name
+		local tikivo_digest="4a0ec7268810177f2ee425996b7a545ee3fd6761056463832778c21e4d0254fe"
+		tikivo_deploy() (
+			local port="$1" work result=1
+			work=$(mktemp -d) || return 1
+			trap 'rm -rf -- "$work"' EXIT
+			curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 "$hy_raw_base/apps/tikivo-dashboard/releases/$tikivo_digest.tar.gz" -o "$work/package.tar.gz" || return 1
+			printf '%s  %s\n' "$tikivo_digest" "$work/package.tar.gz" | sha256sum -c - || return 1
+			tar -xzf "$work/package.tar.gz" -C "$work" || return 1
+			source "$work/app/manager.sh" || return 1
+			tikivo_install_release "$work/app" "${tikivo_digest:0:16}" "$port" && result=0
+			return "$result"
+		)
+		while true; do
+			clear
+			if [ -f "$tikivo_dir/.env" ]; then tikivo_port=$(sed -n 's/^APP_PORT=//p' "$tikivo_dir/.env"); fi
+			if [ -f "$tikivo_dir/manager.sh" ]; then source "$tikivo_dir/manager.sh"; fi
+			echo "Tikivo 经营仪表盘"
+			if docker inspect -f '{{.State.Running}}' tikivo-dashboard 2>/dev/null | grep -qx true; then
+				echo "运行中 · 本机端口 $tikivo_port"
+			else
+				echo "未运行"
+			fi
+			if [ -f "$tikivo_dir/manager.sh" ]; then
+				while read -r tikivo_domain_name; do echo "仪表盘 https://$tikivo_domain_name/"; done < <(tikivo_domains)
+			fi
+			echo "------------------------"
+			echo "1. 安装              2. 更新            3. 卸载"
+			echo "4. 设置/重置账号密码"
+			echo "5. 添加域名访问      6. 删除域名访问"
+			echo "7. 查看服务状态      8. 查看运行日志"
+			echo "0. 返回上一级选单"
+			read -r -p "请输入你的选择: " tikivo_choice || break
+			case "$tikivo_choice" in
+				1|2)
+					if [ "$tikivo_choice" = 2 ] && [ ! -f "$tikivo_dir/.env" ]; then echo "请先选择安装"; break_end; continue; fi
+					install curl tar
+					install_docker
+					if [ ! -f "$tikivo_dir/.env" ]; then
+						read -r -p "仪表盘端口（默认 8792）: " tikivo_port
+						tikivo_port=${tikivo_port:-8792}
+						if ! [[ "$tikivo_port" =~ ^[1-9][0-9]{0,4}$ ]] || ((tikivo_port > 65535)) || ss -H -ltn "sport = :$tikivo_port" | grep -q .; then
+							echo "端口无效或已占用"; break_end; continue
+						fi
+					fi
+					if tikivo_deploy "$tikivo_port"; then add_app_id; else echo "部署失败，请查看上方日志"; fi ;;
+				3)
+					if [ ! -f "$tikivo_dir/.env" ]; then echo "尚未安装"; break_end; continue; fi
+					if [ -n "$(tikivo_domains)" ]; then echo "请先选 6 移除已绑定域名"; break_end; continue; fi
+					read -r -p "卸载容器并保留账号及飞书连接？(y/N): " confirm
+					if [[ "$confirm" =~ ^[Yy]$ ]] && (cd "$tikivo_dir" && docker compose -p tikivo-dashboard down); then
+						if [ -f /home/docker/appno.txt ]; then sed -i '/^125$/d' /home/docker/appno.txt; fi
+						echo "已卸载容器；选择 1 可重新安装"
+					fi ;;
+				4)
+					read -r -p "1. 管理员    2. 新增或重置只读成员: " tikivo_choice
+					case "$tikivo_choice" in 1) docker exec -it tikivo-dashboard python app.py admin ;; 2) docker exec -it tikivo-dashboard python app.py viewer ;; *) echo "已取消" ;; esac ;;
+				5|6)
+					if [ -f "$tikivo_dir/manager.sh" ]; then
+						if [ "$tikivo_choice" = 5 ]; then tikivo_domain add; else tikivo_domain remove; fi
+					else echo "请先安装应用"; fi ;;
+				7) docker inspect -f '容器 {{.State.Status}} · 健康 {{.State.Health.Status}}' tikivo-dashboard ;;
+				8) docker logs --tail 80 tikivo-dashboard ;;
 				0) break ;;
 				*) echo "无效选项" ;;
 			esac
