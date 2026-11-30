@@ -4,7 +4,7 @@ set -euo pipefail
 repo=$(pwd)
 [[ "$(id -u)" = 0 && "${GITHUB_ACTIONS:-}" = true ]] || { echo "Requires an isolated GitHub Actions runner"; exit 1; }
 app="$repo/apps/tikivo-dashboard"
-python3 "$app/package.py"
+python3 "$app/package.py" --check
 git diff --exit-code -- harvey.sh cn/harvey.sh
 bash -n "$app/manager.sh"
 for entry in harvey.sh cn/harvey.sh; do
