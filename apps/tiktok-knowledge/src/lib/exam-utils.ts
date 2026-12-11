@@ -3,6 +3,15 @@
 
 export const EXAM_PICK = { truefalse: 15, choice: 10, multiple: 5, practical: 1 };
 
+export function practicalStatusLabel(record: { status: string; practical_status: string }): string {
+  if (record.status === 'pending' || record.status === 'in_progress') return '未交卷';
+  if (record.status === 'obj_passed') return '待判定';
+  if (record.practical_status === 'passed') return '通过';
+  if (record.practical_status === 'failed') return '未通过';
+  if (record.status === 'failed' && record.practical_status === 'pending') return '客观题未达标，无需判定';
+  return '—';
+}
+
 // 字符串 → 32位无符号种子（FNV-1a）
 function hashSeed(s: string): number {
   let h = 2166136261 >>> 0;

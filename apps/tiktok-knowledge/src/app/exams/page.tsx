@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { api, performLogout } from '@/lib/client';
+import { practicalStatusLabel } from '@/lib/exam-utils';
 import { useAuthBootstrap } from '@/lib/use-auth-bootstrap';
 import { BrandMark } from '@/components/brand-logo';
 
@@ -360,7 +361,7 @@ export default function ExamsPage() {
                     范围：{e.scope} · 达标 {e.pass_score} 分
                     {e.record && <span className={`ml-2 rounded px-1.5 py-0.5 text-[10px] ${e.record.status === 'passed' ? 'bg-emerald-50 text-emerald-600' : e.record.status === 'failed' ? 'bg-rose-50 text-rose-600' : 'bg-slate-100 text-slate-500'}`}>{STATUS_TEXT[e.record.status] ?? e.record.status}</span>}
                   </p>
-                  {e.record && e.record.score != null && <p className="mt-1 text-xs text-slate-400">客观题得分：{e.record.score} · 实操：{{ pending: '待判定', passed: '已通过', failed: '未通过' }[e.record.practical_status] ?? '—'}</p>}
+                  {e.record && e.record.score != null && <p className="mt-1 text-xs text-slate-400">客观题得分：{e.record.score} · 实操：{practicalStatusLabel(e.record)}</p>}
                   {e.record && e.record.status === 'failed' && (
                     <p className={`mt-1 text-[11px] ${e.can_retake ? 'text-amber-600' : 'text-rose-500'}`}>
                       已用 {e.used_attempts}/{e.max_attempts} 次机会{e.can_retake ? ` · 还可补考 ${e.remaining_attempts} 次` : ' · 补考机会已用完'}

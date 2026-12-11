@@ -3,6 +3,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { api, performLogout } from '@/lib/client';
+import { practicalStatusLabel } from '@/lib/exam-utils';
 import { useAuthBootstrap } from '@/lib/use-auth-bootstrap';
 import { BrandMark } from '@/components/brand-logo';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -860,9 +861,7 @@ export default function AdminPage() {
                           <td className="px-3 py-2">{nameOf(r)}</td>
                           <td className="px-3 py-2">{r.score ?? '—'}</td>
                           <td className="px-3 py-2">
-                            {judging
-                              ? <span className="rounded-full bg-amber-200 px-2 py-0.5 text-[11px] font-semibold text-amber-800">待判定</span>
-                              : ({ pending: '待判定', passed: '通过', failed: '未通过' }[r.practical_status] ?? '—')}
+                            <span className={judging ? 'rounded-full bg-amber-200 px-2 py-0.5 text-[11px] font-semibold text-amber-800' : undefined}>{practicalStatusLabel(r)}</span>
                           </td>
                           <td className="px-3 py-2"><span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px]">{STATUS_TEXT[r.status] ?? r.status}</span></td>
                           <td className="px-3 py-2">
