@@ -16092,20 +16092,43 @@ discourse,yunsou,ahhhhfs,nsgame,gying" \
 			if docker ps -a --format "{{.Names}}" 2>/dev/null | grep -q "springboot-backend"; then
 				check_status="${gl_lv}已安装${gl_bai}"
 			fi
-			echo -e "FluxPanel流量转发面板 $check_status"
-			echo "官网: https://github.com/bqlpfy/flux-panel"
-			echo "基于GOST的流量转发/中转管理面板"
-			echo "支持TCP/UDP隧道转发、流量配额、定向限速、多端管理"
+			local flux_dir=""
+			flux_dir=$(docker inspect springboot-backend --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' 2>/dev/null || true)
+			if [ -z "$flux_dir" ] || [ ! -d "$flux_dir" ]; then
+				flux_dir=$(docker inspect gost-mysql --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' 2>/dev/null || true)
+			fi
+			if [ -z "$flux_dir" ] || [ ! -d "$flux_dir" ]; then
+				if [ -f "./docker-compose.yml" ] && grep -q "springboot-backend" ./docker-compose.yml 2>/dev/null; then
+					flux_dir="$(pwd)"
+				elif [ -f "/opt/flux-panel/docker-compose.yml" ]; then
+					flux_dir="/opt/flux-panel"
+				elif [ -f "$HOME/docker-compose.yml" ] && grep -q "springboot-backend" "$HOME/docker-compose.yml" 2>/dev/null; then
+					flux_dir="$HOME"
+				fi
+			fi
+			local frontend_port=6366
+			local backend_port=6365
+			local env_file=""
+			if [ -n "$flux_dir" ] && [ -f "$flux_dir/.env" ]; then
+				env_file="$flux_dir/.env"
+			elif [ -f ".env" ]; then
+				env_file=".env"
+			fi
+			if [ -n "$env_file" ]; then
+				frontend_port=$(grep '^FRONTEND_PORT=' "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d " \r")
+				frontend_port=${frontend_port:-6366}
+				backend_port=$(grep '^BACKEND_PORT=' "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d " \r")
+				backend_port=${backend_port:-6365}
+			fi
+			echo -e "FluxPanel流量转发面板(魔改SOCKS5/HTTP版) $check_status"
+			echo "仓库: https://github.com/359073395/flux-panel"
+			echo "基于GOST的流量转发/住宅IP代理中转管理面板"
+			echo "支持TCP/UDP转发、SOCKS5/HTTP住宅IP中转、按天/月/服务器流量统计、HTTPS域名回连"
 			echo ""
 			if docker ps -a --format "{{.Names}}" 2>/dev/null | grep -q "springboot-backend"; then
 				ip_address
-				local frontend_port=6366
-				local backend_port=6365
-				if [ -f .env ]; then
-					frontend_port=$(grep FRONTEND_PORT .env 2>/dev/null | cut -d= -f2 | tr -d " ")
-					frontend_port=${frontend_port:-6366}
-					backend_port=$(grep BACKEND_PORT .env 2>/dev/null | cut -d= -f2 | tr -d " ")
-					backend_port=${backend_port:-6365}
+				if [ -n "$flux_dir" ]; then
+					echo "部署目录: $flux_dir"
 				fi
 				if [ -n "$ipv4_address" ]; then
 					echo "Web管理面板: http://$ipv4_address:$frontend_port"
@@ -16121,7 +16144,8 @@ discourse,yunsou,ahhhhfs,nsgame,gying" \
 			fi
 			echo ""
 			echo "------------------------"
-			echo "1. 安装              2. 更新            3. 卸载"
+			echo "1. 安装              2. 一键更新(保留数据)"
+			echo "3. 卸载"
 			echo "------------------------"
 			echo "5. 添加域名访问      6. 删除域名访问"
 			echo "7. 查看容器状态      8. 节点端管理"
@@ -16134,19 +16158,68 @@ discourse,yunsou,ahhhhfs,nsgame,gying" \
 					check_disk_space 2
 					install_docker
 					install curl
-check_port_conflict 6365 6366 && { open_port 6365; open_port 6366; } || { echo "安装取消"; break; }
-					echo "net.ipv4.ip_forward = 1" >> /etc/sysctl.conf
-					echo "net.ipv6.conf.all.forwarding = 1" >> /etc/sysctl.conf
+					check_port_conflict 6365 6366 && { open_port 6365; open_port 6366; } || { echo "安装取消"; break; }
+					grep -q "^net.ipv4.ip_forward" /etc/sysctl.conf 2>/dev/null || echo "net.ipv4.ip_forward = 1" >> /etc/sysctl.conf
+					grep -q "^net.ipv6.conf.all.forwarding" /etc/sysctl.conf 2>/dev/null || echo "net.ipv6.conf.all.forwarding = 1" >> /etc/sysctl.conf
 					sysctl -p > /dev/null 2>&1
-					curl -L https://raw.githubusercontent.com/bqlpfy/flux-panel/refs/heads/main/panel_install.sh -o /tmp/panel_install.sh && chmod +x /tmp/panel_install.sh && bash /tmp/panel_install.sh
+					local install_dir="${flux_dir:-/opt/flux-panel}"
+					mkdir -p "$install_dir"
+					(
+						cd "$install_dir" && \
+						curl -fsSL "${gh_proxy}raw.githubusercontent.com/359073395/flux-panel/refs/heads/main/panel_install.sh" -o /tmp/panel_install.sh && \
+						chmod +x /tmp/panel_install.sh && \
+						bash /tmp/panel_install.sh
+					)
 					add_app_id
 					send_stats "安装FluxPanel"
 					;;
 				2)
 					if docker ps -a --format "{{.Names}}" 2>/dev/null | grep -q "springboot-backend"; then
-						docker compose pull 2>/dev/null || docker-compose pull 2>/dev/null
-						docker compose up -d 2>/dev/null || docker-compose up -d 2>/dev/null
-						echo "更新完成"
+						if [ -z "$flux_dir" ] || [ ! -d "$flux_dir" ]; then
+							read -e -p "未自动识别到部署目录，请输入包含 docker-compose.yml 的目录路径: " flux_dir
+						fi
+						if [ -n "$flux_dir" ] && [ -d "$flux_dir" ]; then
+							(
+								cd "$flux_dir" || exit 1
+								if docker ps --format "{{.Names}}" 2>/dev/null | grep -q "^gost-mysql$" && [ -f .env ]; then
+									local db_name db_user db_pass backup_sql
+									db_name=$(grep '^DB_NAME=' .env | tail -n 1 | cut -d= -f2 | tr -d " \r")
+									db_user=$(grep '^DB_USER=' .env | tail -n 1 | cut -d= -f2 | tr -d " \r")
+									db_pass=$(grep '^DB_PASSWORD=' .env | tail -n 1 | cut -d= -f2 | tr -d " \r")
+									backup_sql="backup_before_update_$(date +%Y%m%d_%H%M%S).sql"
+									if [ -n "$db_name" ] && [ -n "$db_user" ] && [ -n "$db_pass" ]; then
+										echo "💾 正在备份现有数据库到 $flux_dir/$backup_sql ..."
+										if docker exec gost-mysql mysqldump -u"$db_user" -p"$db_pass" --single-transaction "$db_name" > "$backup_sql" 2>/dev/null; then
+											echo "✅ 数据库备份完成（所有中转机/隧道/规则数据已保留）"
+										else
+											rm -f "$backup_sql"
+											echo "⚠️ 自动备份失败，将继续保留现有 mysql_data 数据卷升级"
+										fi
+									fi
+								fi
+								if [ -f docker-compose.yml ]; then
+									cp docker-compose.yml "docker-compose.yml.bak.$(date +%Y%m%d_%H%M%S)"
+									if grep -qE "(ghcr\.io/)?bqlpfy/(springboot-backend|vite-frontend)" docker-compose.yml; then
+										echo "🔄 检测到原版镜像配置，正在无损切换为魔改版镜像（保留 .env 与 mysql_data）..."
+										sed -E -i 's|(ghcr\.io/)?bqlpfy/springboot-backend:[^"'\''[:space:]]*|ghcr.io/359073395/flux-panel-backend:latest|g' docker-compose.yml
+										sed -E -i 's|(ghcr\.io/)?bqlpfy/vite-frontend:[^"'\''[:space:]]*|ghcr.io/359073395/flux-panel-frontend:latest|g' docker-compose.yml
+									fi
+								else
+									local compose_file="docker-compose-v4.yml"
+									if ip -6 addr show 2>/dev/null | grep -v "scope link" | grep -q "inet6"; then
+										compose_file="docker-compose-v6.yml"
+									fi
+									curl -fsSL "${gh_proxy}raw.githubusercontent.com/359073395/flux-panel/refs/heads/main/${compose_file}" -o docker-compose.yml
+								fi
+								if [ -f gost.sql ]; then
+									curl -fsSL "${gh_proxy}raw.githubusercontent.com/359073395/flux-panel/refs/heads/main/gost.sql" -o gost.sql || true
+								fi
+								docker compose pull 2>/dev/null || docker-compose pull
+								docker compose up -d 2>/dev/null || docker-compose up -d
+							) && echo "✅ 更新完成！后端启动时会自动迁移数据库新字段，原有中转机、用户和规则全部保留。" || echo "❌ 更新失败，请检查部署目录与 Docker 状态"
+						else
+							echo "❌ 未找到有效部署目录，更新取消"
+						fi
 					else
 						echo "未安装，请先安装"
 					fi
@@ -16155,34 +16228,43 @@ check_port_conflict 6365 6366 && { open_port 6365; open_port 6366; } || { echo "
 					;;
 				3)
 					if docker ps -a --format "{{.Names}}" 2>/dev/null | grep -q "springboot-backend"; then
-						docker compose down --rmi all --volumes --remove-orphans 2>/dev/null || docker-compose down --rmi all --volumes --remove-orphans 2>/dev/null
+						if [ -n "$flux_dir" ] && [ -d "$flux_dir" ]; then
+							(
+								cd "$flux_dir" && \
+								(docker compose down --rmi all --volumes --remove-orphans 2>/dev/null || docker-compose down --rmi all --volumes --remove-orphans 2>/dev/null) && \
+								rm -f panel_install.sh install.sh docker-compose.yml docker-compose-v4.yml docker-compose-v6.yml .env gost.sql temp_migration.sql docker-compose.yml.bak.* 2>/dev/null
+							)
+						else
+							docker compose down --rmi all --volumes --remove-orphans 2>/dev/null || docker-compose down --rmi all --volumes --remove-orphans 2>/dev/null
+							rm -f panel_install.sh install.sh docker-compose.yml docker-compose-v4.yml docker-compose-v6.yml .env gost.sql temp_migration.sql 2>/dev/null
+						fi
 						echo "卸载完成"
 					else
 						echo "未安装"
 					fi
-					close_port 6366
-					close_port 6365
-					rm -f panel_install.sh install.sh docker-compose-v4.yml docker-compose-v6.yml .env gost.sql temp_migration.sql 2>/dev/null
+					close_port "${frontend_port:-6366}"
+					close_port "${backend_port:-6365}"
 					sed -i "/\b${app_id}\b/d" /home/docker/appno.txt
 					send_stats "卸载FluxPanel"
 					;;
 				5)
 					send_stats "FluxPanel域名访问"
 					add_yuming
-					ldnmp_Proxy ${yuming} 127.0.0.1 6366
+					ldnmp_Proxy "${yuming}" 127.0.0.1 "${frontend_port:-6366}"
 					;;
 				6)
 					web_del
 					;;
 				7)
 					docker ps -a --format "table {{.Names}}	{{.Status}}	{{.Ports}}" | head -1
-					docker ps -a --format "table {{.Names}}	{{.Status}}	{{.Ports}}" | grep -E "springboot-backend|gost-mysql|flux"
+					docker ps -a --format "table {{.Names}}	{{.Status}}	{{.Ports}}" | grep -E "springboot-backend|gost-mysql|vite-frontend|flux"
 					;;
 				8)
 					echo "节点端安装命令（在节点服务器上运行）:"
-					echo "curl -L https://raw.githubusercontent.com/bqlpfy/flux-panel/refs/heads/main/install.sh -o install.sh && chmod +x install.sh && ./install.sh"
+					echo "curl -L ${gh_proxy}raw.githubusercontent.com/359073395/flux-panel/refs/heads/main/install.sh -o install.sh && chmod +x install.sh && ./install.sh"
 					echo ""
-					echo "安装后在节点端填入面板地址和后端密钥即可接入"
+					echo "提示：仅面板升级时，原有节点端无需重装（兼容 ip:port 与 域名:6365）；"
+					echo "如需节点端通过 https://你的域名(443/WSS) 加密回连，请在节点端运行上方脚本选 2 更新即可。"
 					;;
 				*)
 					break
