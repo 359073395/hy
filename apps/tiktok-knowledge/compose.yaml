@@ -1,7 +1,7 @@
 name: tiktok-knowledge
 services:
   app:
-    image: ${TIKTOK_IMAGE:-ghcr.io/359073395/tiktok-knowledge:0.3.3}
+    image: ${TIKTOK_IMAGE:-ghcr.io/359073395/tiktok-knowledge:0.3.4}
     container_name: tiktok-knowledge
     restart: unless-stopped
     init: true
@@ -11,6 +11,7 @@ services:
       PGDATABASE_URL: postgres://knowledge:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/knowledge
       POSTGREST_URL: http://rest:3000
       ADMIN_TOKEN: ${ADMIN_TOKEN:?ADMIN_TOKEN is required}
+      KNOWLEDGE_READ_TOKEN: ${KNOWLEDGE_READ_TOKEN:-}
       SITE_URL: ${SITE_URL:-}
       PORT: "3000"
       DATA_DIR: /app/data

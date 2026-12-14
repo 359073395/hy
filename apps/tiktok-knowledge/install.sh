@@ -21,8 +21,9 @@ env_value() {
 set_env_value() {
     local key="$1" value="$2" temporary
     temporary=$(mktemp "$APP_DIR/.env.XXXXXX")
-    awk -v key="$key" -v value="$value" '
-        BEGIN { found = 0 }
+    # Keep secret values out of the process argument list.
+    HY_INSTALL_ENV_VALUE="$value" awk -v key="$key" '
+        BEGIN { found = 0; value = ENVIRON["HY_INSTALL_ENV_VALUE"] }
         index($0, key "=") == 1 { if (!found) print key "=" value; found = 1; next }
         { print }
         END { if (!found) print key "=" value }
@@ -707,6 +708,27 @@ restore_backup() {
     die "恢复失败且自动回滚未完成，请使用 $backup 中的数据库和素材恢复。"
 }
 
+knowledge_key() {
+    local mode="$1" token
+    [ -f "$APP_DIR/.env" ] && [ -f "$APP_DIR/compose.yaml" ] || die "请先安装应用。"
+    grep -q 'KNOWLEDGE_READ_TOKEN:' "$APP_DIR/compose.yaml" || die "请先升级到支持运营助手接口的版本。"
+    token=$(env_value KNOWLEDGE_READ_TOKEN)
+    case "$mode" in
+        --disable-knowledge-key) token="" ;;
+        --rotate-knowledge-key) token=$(openssl rand -hex 32) ;;
+        --knowledge-key) [ -n "$token" ] || token=$(openssl rand -hex 32) ;;
+    esac
+    set_env_value KNOWLEDGE_READ_TOKEN "$token"
+    # Apply the setting to the running container, including retries after a failed recreation.
+    KNOWLEDGE_READ_TOKEN="$token" compose up -d --no-deps --no-build --pull never app
+    wait_healthy || die "应用未通过健康检查，请查看应用日志后重试。"
+    if [ -n "$token" ]; then
+        printf '运营助手专用只读密钥（可读取全部手册，请存入助手服务端密钥配置）：\n%s\n' "$token"
+    else
+        printf '运营助手手册接口已停用。\n'
+    fi
+}
+
 main() {
     ACTION="${1:---install}"
     [ "$#" -eq 0 ] || shift
@@ -726,8 +748,8 @@ main() {
         esac
     done
     case "$ACTION" in
-        --install|--update|--uninstall|--status|--logs|--set-domain|--clear-domain|--restore|--admin-account|--admin-status) ;;
-        *) die "支持 --install、--update、--uninstall、--status、--logs、--set-domain、--clear-domain、--restore、--admin-account、--admin-status，可追加 --ref 提交SHA。" ;;
+        --install|--update|--uninstall|--status|--logs|--set-domain|--clear-domain|--restore|--admin-account|--admin-status|--knowledge-key|--rotate-knowledge-key|--disable-knowledge-key) ;;
+        *) die "支持 --install、--update、--uninstall、--status、--logs、--set-domain、--clear-domain、--restore、--admin-account、--admin-status、--knowledge-key、--rotate-knowledge-key、--disable-knowledge-key，可追加 --ref 提交SHA。" ;;
     esac
     require_runtime
     case "$ACTION" in
@@ -735,6 +757,7 @@ main() {
         --restore) restore_backup "$archive" ;;
         --admin-account) manage_admin_account ;;
         --admin-status) admin_status ;;
+        --knowledge-key|--rotate-knowledge-key|--disable-knowledge-key) knowledge_key "$ACTION" ;;
         --set-domain) set_origin "$origin" ;;
         --clear-domain) set_origin '' ;;
         --status) [ -f "$APP_DIR/compose.yaml" ] || die "尚未安装。"; compose ps ;;

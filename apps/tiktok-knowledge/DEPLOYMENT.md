@@ -1,5 +1,7 @@
 # 一键安装与维护
 
+运营助手接入：升级后运行 `bash /opt/tiktok-knowledge/install.sh --knowledge-key` 启用独立只读密钥。参见[运营助手接入与同步协议](KNOWLEDGE-API.md)及 [OpenAPI 文件](knowledge-api.openapi.yaml)。
+
 在 Harvey 主菜单进入 **11 应用系统 → 123 TikTok 知识系统**。应用菜单提供安装、更新、卸载、超级管理员账号、域名、状态和日志操作。
 
 首次安装会拉取发布镜像、提示设置超级管理员用户名和密码，随后启动网站、PostgreSQL 和内部数据接口。安装完成显示网站地址和 `/admin/login` 后台登录地址。使用刚设置的账号登录，在管理后台导入私有知识包，再新增或批量导入员工。安装目录为 `/opt/tiktok-knowledge`，默认端口为 `8791`。

@@ -1,0 +1,139 @@
+openapi: 3.1.0
+info:
+  title: 运营指南只读接口
+  version: 1.0.0
+servers:
+  - url: https://knowledge.example.com
+    description: 替换为实际知识系统 HTTPS 地址
+security:
+  - knowledgeKey: []
+paths:
+  /api/knowledge/version:
+    get:
+      operationId: getManualVersion
+      summary: 获取运营手册的内容版本
+      responses:
+        '200':
+          description: 当前内容版本
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Version' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/knowledge/catalog:
+    get:
+      operationId: getManualCatalog
+      summary: 按手册顺序读取模块和章节目录
+      responses:
+        '200':
+          description: 目录及其版本
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, modules, chapters]
+                properties:
+                  version: { type: string, format: uuid }
+                  modules:
+                    type: array
+                    items:
+                      type: object
+                      required: [code, label]
+                      properties:
+                        code: { type: string }
+                        label: { type: string }
+                  chapters:
+                    type: array
+                    items: { $ref: '#/components/schemas/Entry' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/knowledge/chapters:
+    get:
+      operationId: getManualChapters
+      summary: 读取指定章节或分页获取手册正文
+      parameters:
+        - { name: id, in: query, description: 只取指定章节；不与分页参数同时使用, schema: { type: string, format: uuid } }
+        - { $ref: '#/components/parameters/Version' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200':
+          description: 章节正文及可继续读取的位置
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, chapters, next_offset]
+                properties:
+                  version: { type: string, format: uuid }
+                  next_offset: { type: [integer, 'null'] }
+                  chapters:
+                    type: array
+                    items:
+                      allOf:
+                        - { $ref: '#/components/schemas/Entry' }
+                        - type: object
+                          required: [html, body_version, updated_at]
+                          properties:
+                            html: { type: string }
+                            body_version: { type: [integer, 'null'] }
+                            updated_at: { type: [string, 'null'], format: date-time }
+        default: { $ref: '#/components/responses/Error' }
+  /api/knowledge/updates:
+    get:
+      operationId: getManualUpdates
+      summary: 获取上次成功同步后需要重取或移除的章节 ID
+      parameters:
+        - { name: since, in: query, required: true, schema: { type: string, format: uuid } }
+        - { $ref: '#/components/parameters/Version' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200':
+          description: 按章节合并的变更
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, changes, next_offset]
+                properties:
+                  version: { type: string, format: uuid }
+                  next_offset: { type: [integer, 'null'] }
+                  changes:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, operation]
+                      properties:
+                        id: { type: string, format: uuid }
+                        operation: { type: string, enum: [upsert, delete] }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    knowledgeKey: { type: http, scheme: bearer }
+  parameters:
+    Version: { name: version, in: query, description: 固定本次读取版本, schema: { type: string, format: uuid } }
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 10 } }
+    Offset: { name: offset, in: query, description: 翻页时同时传回 version, schema: { type: integer, minimum: 0, default: 0 } }
+  responses:
+    Error:
+      description: 400 参数错误；401 未授权；404 章节不存在；409 版本变化请重试；410 重新全量同步；503 未启用或服务不可用
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties: { error: { type: string } }
+  schemas:
+    Version:
+      type: object
+      required: [version]
+      properties: { version: { type: string, format: uuid } }
+    Entry:
+      type: object
+      required: [id, module, section_no, title, sort_order, is_public]
+      properties:
+        id: { type: string, format: uuid }
+        module: { type: string }
+        section_no: { type: string }
+        title: { type: string }
+        sort_order: { type: integer }
+        is_public: { type: boolean }

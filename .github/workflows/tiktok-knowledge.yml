@@ -60,11 +60,14 @@ jobs:
           echo "::add-mask::$database_password"
           echo "::add-mask::$admin_password"
           printf 'ADMIN_TOKEN=%s\nPOSTGRES_PASSWORD=%s\nSITE_URL=http://127.0.0.1:8791\nAPP_PORT=8791\nTIKTOK_IMAGE=tiktok-knowledge:test\nTEST_ADMIN_USERNAME=ci-admin\nTEST_ADMIN_PASSWORD=%s\n' "$admin_token" "$database_password" "$admin_password" > .env
+          printf 'KNOWLEDGE_READ_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env
           mkdir -p data
           sudo chown 1001:1001 data
           docker compose up -d --wait --wait-timeout 240
       - name: Verify permissions, imports and exams through HTTP
         run: node --env-file=.env tests/integration.mjs
+      - name: Verify the read-only manual feed and incremental sync through HTTP
+        run: node --env-file=.env tests/manual-feed.mjs
       - name: Verify password setup and selected administrator reset
         run: node --env-file=.env tests/admin-credentials.mjs
       - name: Verify employee token changes synchronize with administrator data
