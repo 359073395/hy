@@ -16181,7 +16181,23 @@ discourse,yunsou,ahhhhfs,nsgame,gying" \
 						if [ -n "$flux_dir" ] && [ -d "$flux_dir" ]; then
 							(
 								cd "$flux_dir" || exit 1
-								if docker ps --format "{{.Names}}" 2>/dev/null | grep -q "^gost-mysql$" && [ -f .env ]; then
+								local is_sqlite="false"
+								if grep -qE "(DB_PATH|sqlite_data)" docker-compose.yml 2>/dev/null || ! docker ps -a --format "{{.Names}}" 2>/dev/null | grep -q "^gost-mysql$"; then
+									is_sqlite="true"
+								fi
+								if [ "$is_sqlite" = "true" ]; then
+									if docker ps --format "{{.Names}}" 2>/dev/null | grep -q "^springboot-backend$"; then
+										local backup_db="backup_gost_$(date +%Y%m%d_%H%M%S).db"
+										echo "💾 正在备份 SQLite 数据库到 $flux_dir/$backup_db ..."
+										docker exec springboot-backend sh -c 'if command -v sqlite3 >/dev/null 2>&1 && [ -f /app/data/gost.db ]; then sqlite3 /app/data/gost.db ".backup /tmp/backup.db"; fi' 2>/dev/null || true
+										if docker cp springboot-backend:/tmp/backup.db "./$backup_db" 2>/dev/null || docker cp springboot-backend:/app/data/gost.db "./$backup_db" 2>/dev/null; then
+											echo "✅ 数据库备份完成（所有中转机/隧道/规则数据已保留）"
+										else
+											rm -f "./$backup_db"
+											echo "⚠️ 自动备份跳过，将继续保留现有 sqlite_data 数据卷升级"
+										fi
+									fi
+								elif docker ps --format "{{.Names}}" 2>/dev/null | grep -q "^gost-mysql$" && [ -f .env ]; then
 									local db_name db_user db_pass backup_sql
 									db_name=$(grep '^DB_NAME=' .env | tail -n 1 | cut -d= -f2 | tr -d " \r")
 									db_user=$(grep '^DB_USER=' .env | tail -n 1 | cut -d= -f2 | tr -d " \r")
@@ -16200,7 +16216,7 @@ discourse,yunsou,ahhhhfs,nsgame,gying" \
 								if [ -f docker-compose.yml ]; then
 									cp docker-compose.yml "docker-compose.yml.bak.$(date +%Y%m%d_%H%M%S)"
 									if grep -qE "(ghcr\.io/)?bqlpfy/(springboot-backend|vite-frontend)" docker-compose.yml; then
-										echo "🔄 检测到原版镜像配置，正在无损切换为魔改版镜像（保留 .env 与 mysql_data）..."
+										echo "🔄 检测到原版镜像配置，正在无损切换为魔改版镜像（保留 .env 与数据卷）..."
 										sed -E -i 's|(ghcr\.io/)?bqlpfy/springboot-backend:[^"'\''[:space:]]*|ghcr.io/359073395/flux-panel-backend:latest|g' docker-compose.yml
 										sed -E -i 's|(ghcr\.io/)?bqlpfy/vite-frontend:[^"'\''[:space:]]*|ghcr.io/359073395/flux-panel-frontend:latest|g' docker-compose.yml
 									fi
@@ -16211,12 +16227,32 @@ discourse,yunsou,ahhhhfs,nsgame,gying" \
 									fi
 									curl -fsSL "${gh_proxy}raw.githubusercontent.com/359073395/flux-panel/refs/heads/main/${compose_file}" -o docker-compose.yml
 								fi
-								if [ -f gost.sql ]; then
+								if [ "$is_sqlite" = "true" ]; then
+									echo "⏳ 正在优雅停止旧容器并同步 SQLite WAL 数据..."
+									docker stop -t 30 springboot-backend 2>/dev/null || true
+									docker stop -t 10 vite-frontend 2>/dev/null || true
+									sleep 5
+									docker compose down 2>/dev/null || docker-compose down 2>/dev/null || true
+								elif [ -f gost.sql ]; then
 									curl -fsSL "${gh_proxy}raw.githubusercontent.com/359073395/flux-panel/refs/heads/main/gost.sql" -o gost.sql || true
 								fi
-								docker compose pull 2>/dev/null || docker-compose pull
-								docker compose up -d 2>/dev/null || docker-compose up -d
-							) && echo "✅ 更新完成！后端启动时会自动迁移数据库新字段，原有中转机、用户和规则全部保留。" || echo "❌ 更新失败，请检查部署目录与 Docker 状态"
+								docker compose pull 2>/dev/null || docker-compose pull || exit 1
+								docker compose up -d 2>/dev/null || docker-compose up -d || exit 1
+								echo "🔍 等待后端容器就绪（检查数据库连接与表结构迁移）..."
+								local i backend_health="unknown"
+								for i in $(seq 1 90); do
+									backend_health=$(docker inspect -f '{{.State.Health.Status}}' springboot-backend 2>/dev/null || echo "unknown")
+									if [ "$backend_health" = "healthy" ]; then
+										break
+									fi
+									sleep 1
+								done
+								if [ "$backend_health" != "healthy" ]; then
+									echo "⚠️ 后端健康检查未通过（状态: $backend_health），最近日志如下："
+									docker logs --tail 25 springboot-backend 2>&1 || true
+									exit 1
+								fi
+							) && echo "✅ 更新完成！后端已健康就绪并完成 SQLite/表结构自动迁移，原有中转机、用户和规则全部保留。" || echo "❌ 更新失败，请检查上方日志与 Docker 状态"
 						else
 							echo "❌ 未找到有效部署目录，更新取消"
 						fi
