@@ -36,7 +36,7 @@ done
 mkdir -p -- "$output"
 output=$(cd -- "$output" && pwd -P)
 [ "$output" != / ] || die 'The filesystem root cannot be the output directory'
-prefix="tiktok-knowledge-$version-linux-$architecture-full"
+prefix="tiktok-knowledge-$version-linux-$architecture"
 lock="$output/.$prefix.lock"
 mkdir -- "$lock" || die 'Another package task is using this output directory'
 
@@ -58,16 +58,20 @@ for image in "${images[@]}"; do
 done
 
 work=$(mktemp -d "$output/.offline-package.XXXXXX")
-# Streaming avoids retaining a second full archive. 90 MiB is below the 100 MB attachment cap.
-docker save "${images[@]}" | gzip -6 | split -b 90M -d -a 3 - "$work/$prefix.tar.gz.part-"
-parts=("$work/$prefix.tar.gz.part-"[0-9][0-9][0-9])
-[ "${#parts[@]}" -gt 0 ] || die 'Docker did not produce any image archive parts'
-(
+package() (
+    local stem="$prefix-$1"
+    shift
     cd -- "$work"
-    sha256sum "$prefix.tar.gz.part-"[0-9][0-9][0-9] > "$prefix.sha256"
-    sha256sum --check "$prefix.sha256"
+    # The legacy full archive is still usable by older installed scripts.
+    docker save "$@" | gzip -6 | split -b 90M -d -a 3 - "$stem.tar.gz.part-"
+    parts=("$stem.tar.gz.part-"[0-9][0-9][0-9])
+    [ "${#parts[@]}" -gt 0 ] || die 'Docker did not produce any image archive parts'
+    sha256sum "${parts[@]}" > "$stem.sha256"
+    sha256sum --check "$stem.sha256"
+    printf '%s bytes: %s\n' "$(cat "${parts[@]}" | wc -c)" "$stem"
 )
-# Publish the manifest last; its existence marks a complete package.
-mv -- "${parts[@]}" "$output/"
-mv -- "$work/$prefix.sha256" "$output/"
-printf 'Created %s parts and %s.sha256 in %s\n' "${#parts[@]}" "$prefix" "$output"
+package full "${images[@]}"
+package app "${images[0]}"
+# Only expose manifests after both archives have been verified.
+mv -- "$work/"*.part-* "$output/"
+mv -- "$work/"*.sha256 "$output/"
