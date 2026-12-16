@@ -178,17 +178,6 @@ export default function MaterialViewer({ state, onClose, onDeleted }: { state: V
   const imgList = state.materials.filter((m) => m.file_type === 'image' && m.url).map((m) => m.url as string);
   const imgIndex = (m: ChapterMaterial) => Math.max(0, imgList.findIndex((u) => u === m.url));
 
-  // 18.1 预加载：素材弹层一打开就把图片预热进浏览器缓存，
-  // 这样点图进 lightbox 时 <img> 立刻命中缓存、秒显（不再黑屏数秒）。
-  useEffect(() => {
-    imgList.forEach((u) => {
-      const im = new Image();
-      im.decoding = 'async';
-      im.src = u;
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imgList.join('|')]);
-
   return (
     <div className="fixed inset-0 z-[3000] flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
       <div className="max-h-[85vh] w-full max-w-lg overflow-auto rounded-xl bg-white p-5" onClick={(e) => e.stopPropagation()}>
@@ -235,20 +224,20 @@ export default function MaterialViewer({ state, onClose, onDeleted }: { state: V
                 )}
               </div>
               {m.file_type === 'video' ? (
-                // 点击手势触发后立即自动播放；controls 提供进度条拖拽
+                // 单个视频保留点击即播；有多个素材时只下载用户选择播放的视频。
                 <video
                   key={`v-${m.id}`}
                   src={m.url ?? undefined}
                   controls
                   playsInline
-                  autoPlay
-                  preload="metadata"
+                  autoPlay={state.materials.length === 1}
+                  preload={state.materials.length === 1 ? 'metadata' : 'none'}
                   className="w-full rounded"
                   onClick={(e) => (e.currentTarget.muted ? (e.currentTarget.muted = false) : undefined)}
                 />
               ) : (
                 /* eslint-disable-next-line @next/next/no-img-element */
-                <img src={m.url ?? undefined} alt={`素材 ${i + 1}`} className="w-full rounded" draggable={false} />
+                <img src={m.url ?? undefined} alt={`素材 ${i + 1}`} loading="lazy" decoding="async" className="w-full rounded" draggable={false} />
               )}
             </div>
           ))}
