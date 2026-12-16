@@ -1,10 +1,11 @@
+import { withTransaction } from '@/lib/server/db';
 import { NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/storage/database/supabase-client';
 import { getCurrentUser, hashToken, isAdmin, isSuperAdmin } from '@/lib/auth';
 import { deleteUserWithCascade, clearCustomToken, setMemberToken } from '@/lib/server/bootstrap-utils';
 import { validateMemberToken } from '@/lib/passphrase';
 
-const VALID_TIERS = ['M2', 'M4', 'M6'];
+const VALID_TIERS = ['M2', 'M4', 'M6', 'M8'];
 const VALID_ROLES = ['employee', 'admin', 'super_admin'];
 
 export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }> }) {
@@ -31,18 +32,11 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.status });
     return NextResponse.json({ ok: true, tokenKind: body.tokenKind, message: '成员密令已更新' });
   }
-  const client = getSupabaseClient();
-
-  const { data: target } = await client
-    .from('users')
-    .select('id, name, role, tier, status')
-    .eq('id', id)
-    .single();
-  if (!target) return NextResponse.json({ error: '成员不存在' }, { status: 404 });
-  if (target.role !== 'employee' && !isSuperAdmin(op)) return NextResponse.json({ error: '仅超管可管理管理员账户' }, { status: 403 });
-
+  // Role and tier checks run under the same row lock as the write.
   // 管理员一键清空该成员的自定义密令（重置后仅原始密令可用）
   if (body.clearCustom === true) {
+    const { data: target } = await getSupabaseClient().from('users').select('role').eq('id', id).single();
+    if (!target || (target.role !== 'employee' && !isSuperAdmin(op))) return NextResponse.json({ error: '无权限' }, { status: 403 });
     const res = await clearCustomToken(id, op.id);
     if (!res.ok) return NextResponse.json({ error: `重置失败：${res.error ?? '未知错误'}` }, { status: 500 });
     return NextResponse.json({ ok: true, clearedCustom: true });
@@ -63,14 +57,21 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     return NextResponse.json({ error: '不能停用或降级当前超管账户' }, { status: 400 });
   }
 
+  if (body.revokeLegacy === true) patch.legacy_chapters = [];
   if (Object.keys(patch).length === 0) return NextResponse.json({ error: '无有效字段' }, { status: 400 });
-
-  const updated = await client.from('users').update(patch).eq('id', id);
-  if (updated.error) return NextResponse.json({ error: '保存成员失败' }, { status: 500 });
-  // 停用即失效：删除该用户所有会话
-  if (patch.status === 'disabled') await client.from('sessions').delete().eq('user_id', id);
-
-  return NextResponse.json({ ok: true });
+  const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 300) : '';
+  if ((patch.tier || patch.legacy_chapters) && !reason) return NextResponse.json({ error: '请填写授权或调整原因' }, { status: 400 });
+  return withTransaction(async db => {
+    const before = (await db.query('SELECT role,tier,status,legacy_chapters FROM users WHERE id=$1 FOR UPDATE', [id])).rows[0];
+    if (!before) return NextResponse.json({ error: '成员不存在' }, { status: 404 });
+    if (before.role !== 'employee' && !isSuperAdmin(op)) return NextResponse.json({ error: '无权限' }, { status: 403 });
+    const keys = Object.keys(patch); // Only the explicitly validated fields above.
+    const after = (await db.query(`UPDATE users SET ${keys.map((k,i) => `${k}=$${i+2}`).join(',')}
+      WHERE id=$1 RETURNING role,tier,status,legacy_chapters`, [id, ...Object.values(patch)])).rows[0];
+    if (patch.status === 'disabled') await db.query('DELETE FROM sessions WHERE user_id=$1', [id]);
+    await db.query("INSERT INTO audit_logs(user_id,action,detail) VALUES($1,'member_changed',$2)", [op.id, { target_user_id: id, before, after, reason, fields: keys }]);
+    return NextResponse.json({ ok: true });
+  });
 }
 
 export async function DELETE(_req: Request, ctx: { params: Promise<{ id: string }> }) {

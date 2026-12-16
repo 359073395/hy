@@ -32,3 +32,9 @@ curl --fail-with-body -sS -H "Authorization: Bearer $KNOWLEDGE_READ_TOKEN" "$KNO
 | `409 version_changed` | 读取过程中手册又变化了。丢弃此次未提交内容，从原本地版本重试。 |
 | `410 full_sync_required` | 原游标不属于当前手册历史，例如恢复了另一份备份。重新全量同步。 |
 | `503` | `feed_disabled` 表示专用密钥未启用；`feed_unavailable` 表示暂时读不到数据，可稍后重试。 |
+
+## 员工按权限实时查阅（0.4.0）
+
+同站点内使用当前登录会话，`GET /api/knowledge/me` 获取本人可读目录，`GET /api/knowledge/me?id=章节UUID` 获取可读正文。未登录为 401，无权或不存在为 404；不接受用户 ID、等级或全量同步密钥作为身份。管理员会话能看整本。员工问答应在每次检索时以当前会话重新取可读范围，切换账号、停用、收回权限后不得复用之前的结果。响应禁止共享缓存；此入口不提供增量同步，不要把员工 Cookie 发给第三方。
+
+原四个 Bearer 接口仍是整本同步，原始 is_public 标记不等于个人可读权限，特别是历史包的 M7/M8。单独升级知识系统不会自动修改外部助手的检索行为。

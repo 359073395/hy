@@ -10,7 +10,8 @@ export interface AuthUser {
   id: string;
   name: string;
   role: 'super_admin' | 'admin' | 'employee';
-  tier: 'M2' | 'M4' | 'M6';
+  tier: 'M2' | 'M4' | 'M6' | 'M8';
+  legacy_chapters?: string[];
   status: 'active' | 'disabled';
 }
 
@@ -78,13 +79,13 @@ export async function getSessionUser(): Promise<AuthUser | null> {
 
     const { data: user, error: userErr } = await client
       .from('users')
-      .select('id, name, role, tier, status')
+      .select('id, name, role, tier, status, legacy_chapters')
       .eq('id', sess.user_id)
       .maybeSingle();
     if (userErr) throw new Error(userErr.message);
     if (!user || user.status !== 'active') return null;
 
-    return { id: user.id, name: user.name, role: user.role, tier: user.tier, status: user.status };
+    return { id: user.id, name: user.name, role: user.role, tier: user.tier, legacy_chapters: user.legacy_chapters, status: user.status };
   } catch {
     return null;
   }

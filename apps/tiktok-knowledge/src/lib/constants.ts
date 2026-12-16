@@ -9,7 +9,7 @@ export const MODULES = [
   { code: 'M8', label: '违规处理与申诉' },
   { code: 'APPENDIX', label: '附录' },
 ];
-const PUBLIC_MODULES = new Set(['M7', 'M8', 'APPENDIX']);
+const PUBLIC_MODULES = new Set(['APPENDIX']);
 
 export function moduleLabel(code: string): string {
   const found = MODULES.find((m) => m.code === code);
@@ -38,12 +38,13 @@ export const TIER_LABEL: Record<string, string> = {
   M2: 'M2（M1–M2）',
   M4: 'M4（M1–M4）',
   M6: 'M6（M1–M6）',
+  M8: 'M8（M1–M8）',
 };
 
 export const EXAM_DEFS = [
-  { code: 'ops_assistant', name: '运营助理考核', scope: 'M1+M2', passScore: 80, recoveryTier: 'M2' },
-  { code: 'product_ops', name: '商品运营考核', scope: 'M3+M4', passScore: 80, recoveryTier: 'M2' },
-  { code: 'content_ops', name: '内容运营考核', scope: 'M5+M6', passScore: 80, recoveryTier: 'M2' },
+  { code: 'ops_assistant', name: '运营助理考核', scope: 'M1+M2', passScore: 80, requiredTier: 'M2', targetTier: 'M4' },
+  { code: 'product_ops', name: '商品运营考核', scope: 'M3+M4', passScore: 80, requiredTier: 'M4', targetTier: 'M6' },
+  { code: 'content_ops', name: '内容运营考核', scope: 'M5+M6', passScore: 80, requiredTier: 'M6', targetTier: 'M8' },
 ] as const;
 
 /** 每门考核的总作答次数上限（首次正考 + 3 次补考 = 4 次机会） */

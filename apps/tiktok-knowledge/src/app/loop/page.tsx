@@ -267,6 +267,13 @@ export default function LoopOverviewPage() {
   const [loadError, setLoadError] = useState('');
   const [loaded, setLoaded] = useState(false);
   const router = useRouter();
+  const [visible, setVisible] = useState(new Set<string>());
+  const lock = (code: string) => {
+    if (!code || visible.has(code.toUpperCase())) return '';
+    const n = Number(code.replace(/^M/i, '').split('.')[0]);
+    const required = Math.ceil(n / 2) * 2;
+    return required && required <= 8 && `M${required}` > (boot.user?.tier ?? '') && !isAdmin ? `需 M${required} 解锁` : '章节暂不可用';
+  };
   const boot = useAuthBootstrap();
   const isAdmin = boot.user?.role === 'admin' || boot.user?.role === 'super_admin';
   useEffect(() => {
@@ -276,8 +283,10 @@ export default function LoopOverviewPage() {
       return;
     }
     let cancelled = false;
-    api<{ stations: Omit<Station, 'icon'>[] }>('/api/loop')
-      .then((result) => {
+    Promise.all([api<{ stations: Omit<Station, 'icon'>[] }>('/api/loop'),
+      api<{ chapters: { module: string; section_no: string; id: string }[] }>('/api/knowledge/me')])
+      .then(([result, catalog]) => {
+        if (!cancelled) setVisible(new Set(catalog.chapters.flatMap(c => [c.module,c.section_no.toUpperCase(),c.id.toUpperCase()])));
         if (!cancelled) setStations(result.stations.map((s) => ({ ...s, icon: ICONS[s.id] ?? <IconEngine /> })));
       })
       .catch((error: Error & { status?: number }) => {
@@ -500,7 +509,7 @@ export default function LoopOverviewPage() {
                 <p className="d-drive">{active.drive}</p>
               </div>
               <div className="lp-detail-body">
-                <a
+                {lock(active.modules[0]?.code ?? '') ? <span className="lp-detail-cta">{lock(active.modules[0]?.code ?? '')}</span> : <a
                   className="lp-detail-cta"
                   href={(() => {
                     const c = active.modules[0]?.code ?? '';
@@ -510,10 +519,11 @@ export default function LoopOverviewPage() {
                   })()}
                 >
                   在手册中打开「{active.name}」章节 →
-                </a>
+                </a>}
                 <h3>对应手册模块 <span className="lp-mod-hint">（可点击下钻）</span></h3>
                 <div className="lp-modules">
                   {active.modules.map((m) => {
+                    if (lock(m.code)) return <span key={m.code} className="lp-chip">{m.name} · {lock(m.code)}</span>;
                     const target = /^M[1-8]$/i.test(m.code) || m.code.toLowerCase() === 'appendix'
                       ? `/manual#${m.code.toUpperCase()}`
                       : `/manual#${m.code}`;
@@ -533,7 +543,7 @@ export default function LoopOverviewPage() {
                     ) : (
                       <li key={i}>
                         {p.text}
-                        {p.to && (
+                        {p.to && (lock(p.to) ? <span className="lp-drill">{lock(p.to)}</span> :
                           <a className="lp-drill" href={`/manual#${p.to}`}>
                             #{p.to}
                           </a>
@@ -577,9 +587,9 @@ export default function LoopOverviewPage() {
                     <span className="cc-main">
                       <b>{s.name}</b>
                       <small>{s.part}｜{s.sub}</small>
-                      <a className="lp-cross-cta" href={crossTarget} onClick={(e) => e.stopPropagation()}>
+                      {lock(c0) ? <span className="lp-cross-cta">{lock(c0)}</span> : <a className="lp-cross-cta" href={crossTarget} onClick={(e) => e.stopPropagation()}>
                         进入 {c0} 章节 →
-                      </a>
+                      </a>}
                     </span>
                   </button>
                 );

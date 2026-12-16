@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 
 const base = process.env.TEST_URL || 'http://127.0.0.1:8791';
@@ -77,13 +77,14 @@ const questions = [
 ];
 let retakeToken;
 let retakeRecordId;
+const examCode = process.argv.includes('--legacy-api') ? 'product_ops' : 'ops_assistant';
 const pack = {
   schemaVersion: 1,
   chapters: [
     { module: 'M1', sectionNo: '1.1', title: 'CI chapter', sortOrder: 1, isPublic: false, html: '<p>CI original content</p><img src="/notes/test.png" alt="test" />' },
     { module: 'M6', sectionNo: '6.1', title: 'CI restricted', sortOrder: 2, isPublic: false, html: '<p>Restricted content</p><img src="/notes/restricted.png" />' },
   ],
-  exams: [{ code: 'product_ops', name: 'CI product exam', questions }],
+  exams: [{ code: examCode, name: 'CI product exam', questions }],
   assets: [
     { path: 'notes/test.png', contentType: 'image/png', base64: png },
     { path: 'notes/restricted.png', contentType: 'image/png', base64: restrictedPng },
@@ -130,7 +131,7 @@ await check('invalid asset path fails without partial chapter writes', async () 
   const now = (await request('/api/manual', { cookie: admin.cookie })).data;
   assert.equal(now.chapters.some(c => c.title === 'MUST NOT EXIST'), false);
 });
-const exam = (await request('/api/exams', { cookie: employee.cookie })).data.exams.find(e => e.code === 'product_ops');
+const exam = (await request('/api/exams', { cookie: employee.cookie })).data.exams.find(e => e.code === examCode);
 const assigned = (await request(`/api/admin/exams/${exam.id}/assign`, { cookie: admin.cookie, method: 'POST', status: 201, body: { userId: member.id } })).data.record;
 const first = (await request(`/api/exams/records/${assigned.id}`, { cookie: employee.cookie })).data;
 await check('exam issues 31 stable questions without answers', async () => {
@@ -246,6 +247,65 @@ await check('CSV exports retain Chinese encoding and full exam answers', async (
     assert.ok(csv.includes(scope === 'members' ? token : assigned.id));
     if (scope === 'exams') assert.ok(csv.includes('question_snapshot'));
   }
+});
+if (!process.argv.includes('--legacy-api')) await check('four tiers, progress, three retries, audited grant and employee-only catalog', async () => {
+  const token = randomBytes(18).toString('hex');
+  const userId = (await request('/api/admin/users', { cookie: admin.cookie, method: 'POST', status: 201, body: { name: 'CI progression', token } })).data.user.id;
+  const { cookie } = await login(token);
+  const post = async (path, body, status = 200, session = cookie) => (await request(path, { cookie: session, method: 'POST', body, status })).data;
+  const addition = { schemaVersion: 1, assets: [], chapters: [{ module: 'M8', sectionNo: '8.1', title: 'CI advanced', sortOrder: 9, isPublic: true, html: '<p>Advanced</p>' }],
+    exams: ['product_ops','content_ops'].map(code => ({ code, name: code, questions })) };
+  await post('/api/admin/knowledge', { action: 'apply', mode: 'add', package: addition }, 200, admin.cookie);
+  const advanced = (await request('/api/manual', { cookie: admin.cookie })).data.chapters.find(c => c.module === 'M8');
+  const mine = async () => (await request('/api/exams', { cookie })).data;
+  const { exams } = await mine();
+  assert.deepEqual(exams.map(e => e.code), ['ops_assistant','product_ops','content_ops']);
+  await request(`/api/knowledge/me?id=${advanced.id}`, { cookie, status: 404 });
+  await request('/api/knowledge/me?tier=M8', { cookie, status: 400 });
+  await request('/api/manual/progress', { cookie, method: 'PUT', body: { chapterId: advanced.id, completed: true }, status: 403 });
+  await request('/api/manual/progress', { cookie, method: 'PUT', body: { chapterId: chapter.id, completed: true } });
+  assert.equal((await request('/api/manual', { cookie })).data.chapters.find(c => c.id === chapter.id).completed, true);
+  const issue = (i, status = 201) => post(`/api/admin/exams/${exams[i].id}/assign`, { userId }, status, admin.cookie);
+  const retry = (i, status = 201) => post(`/api/exams/${exams[i].id}/retake`, {}, status);
+  await retry(0, 403);
+  await issue(1, 400);
+  for (const [i, target] of ['M4','M6','M8'].entries()) {
+    let { record } = await issue(i);
+    await issue(i, 400);
+    if (i === 2) {
+      for (let n = 1; n <= 4; n++) {
+        const path = `/api/exams/records/${record.id}`;
+        const paper = (await request(path, { cookie })).data;
+        const answers = Object.fromEntries(paper.questions.slice(0, n === 2 ? 24 : 23).map(q => [q.id, questions.find(f => f.question_text === q.question_text).answer]));
+        const result = await post(path, { answers });
+        assert.equal(result.score, n === 2 ? 80 : 77);
+        assert.equal(result.review.at(-1).explanation, null);
+        if (n === 2) await post(`/api/admin/exams/records/${record.id}/practical`, { status: 'failed' }, 200, admin.cookie);
+        assert.equal((await mine()).tier, 'M6');
+        if (n < 4) record = (await retry(i)).record;
+      }
+      await retry(i, 400);
+      const grant = { userId, requestId: randomUUID(), quantity: 1, reason: 'CI retraining' };
+      await Promise.all([1,2].map(() => post(`/api/admin/exams/${exams[i].id}/grant`, grant, 200, admin.cookie)));
+      assert.equal((await mine()).exams[i].remaining_attempts, 1);
+      record = (await retry(i)).record;
+    }
+    const path = `/api/exams/records/${record.id}`;
+    const paper = (await request(path, { cookie })).data;
+    const answers = Object.fromEntries(paper.questions.map(q => [q.id, questions.find(f => f.question_text === q.question_text).answer ?? 'CI text']));
+    const result = await post(path, { answers });
+    assert.equal(result.status, 'obj_passed');
+    assert.deepEqual((await request(path, { cookie })).data.result.review, result.review);
+    assert.equal((await mine()).tier, exams[i].required_tier);
+    await post(`/api/admin/exams/records/${record.id}/practical`, { status: 'passed' }, 200, admin.cookie);
+    assert.equal((await mine()).tier, target);
+  }
+  assert.equal((await mine()).exams[2].history.length, 5);
+  assert.equal((await request(`/api/knowledge/me?id=${advanced.id}`, { cookie })).data.chapters[0].id, advanced.id);
+  await request(`/api/admin/users/${userId}`, { cookie: admin.cookie, method: 'PATCH', body: { tier: 'M2', reason: 'CI restriction' } });
+  await request(`/api/knowledge/me?id=${advanced.id}`, { cookie, status: 404 });
+  await request(`/api/admin/users/${userId}`, { cookie: admin.cookie, method: 'PATCH', body: { tier: 'M8', reason: 'CI manual grant' } });
+  assert.equal((await mine()).tier, 'M8');
 });
 await mkdir('test-results', { recursive: true });
 await writeFile('test-results/state.json', JSON.stringify({ employeeId: member.id, recordId: assigned.id, retakeToken, retakeRecordId }));

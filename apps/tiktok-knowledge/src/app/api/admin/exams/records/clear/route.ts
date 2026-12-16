@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { withTransaction } from '@/lib/server/db';
 import { getCurrentUser, isAdmin } from '@/lib/auth';
 
 /**
@@ -15,19 +15,13 @@ export async function POST(req: Request) {
   const userId: string = body.userId;
   if (!userId) return NextResponse.json({ error: '缺少 userId' }, { status: 400 });
 
-  const client = getSupabaseClient();
-  const { data: user } = await client.from('users').select('id,name').eq('id', userId).single();
-  if (!user) return NextResponse.json({ error: '成员不存在' }, { status: 404 });
-
-  const { data: rows, error } = await client.from('exam_records').select('id').eq('user_id', userId);
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-  const ids = (rows ?? []).map((r: { id: string }) => r.id);
-  if (ids.length === 0) {
-    return NextResponse.json({ ok: true, deleted: 0, message: `${user.name} 没有考核记录` });
-  }
-
-  const { error: delErr } = await client.from('exam_records').delete().in('id', ids);
-  if (delErr) return NextResponse.json({ error: delErr.message }, { status: 500 });
-
-  return NextResponse.json({ ok: true, deleted: ids.length, name: user.name });
+  return withTransaction(async db => {
+    const member = (await db.query('SELECT id,name FROM users WHERE id=$1 FOR UPDATE', [userId])).rows[0];
+    if (!member) return NextResponse.json({ error: '成员不存在' }, { status: 404 });
+    const count = (await db.query('SELECT count(*)::int AS n FROM exam_records WHERE user_id=$1', [userId])).rows[0].n;
+    if (body.expectedCount !== count) return NextResponse.json({ error: '记录数量有变化，请刷新后重新确认' }, { status: 409 });
+    const { rows } = await db.query('DELETE FROM exam_records WHERE user_id=$1 RETURNING id,exam_id,status,score', [userId]);
+    await db.query("INSERT INTO audit_logs(user_id,action,detail) VALUES($1,'exams_cleared',$2)", [op.id, { target_user_id: userId, count, records: rows }]);
+    return NextResponse.json({ ok: true, deleted: rows.length, name: member.name });
+  });
 }

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { withTransaction } from '@/lib/server/db';
 import { getCurrentUser, isAdmin } from '@/lib/auth';
 
 /**
@@ -11,12 +11,11 @@ export async function DELETE(_req: Request, ctx: { params: Promise<{ recordId: s
   if (!op || !isAdmin(op)) return NextResponse.json({ error: '无权限' }, { status: 403 });
 
   const { recordId } = await ctx.params;
-  const client = getSupabaseClient();
-  const { data } = await client.from('exam_records').select('id').eq('id', recordId).single();
-  if (!data) return NextResponse.json({ error: '记录不存在' }, { status: 404 });
-
-  const { error } = await client.from('exam_records').delete().eq('id', recordId);
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-
-  return NextResponse.json({ ok: true, deleted: 1 });
+  return withTransaction(async db => {
+    await db.query('SELECT id FROM users WHERE id=(SELECT user_id FROM exam_records WHERE id=$1) FOR UPDATE', [recordId]);
+    const record = (await db.query('DELETE FROM exam_records WHERE id=$1 RETURNING user_id,exam_id,status,score', [recordId])).rows[0];
+    if (!record) return NextResponse.json({ error: '记录不存在' }, { status: 404 });
+    await db.query("INSERT INTO audit_logs(user_id,action,detail) VALUES($1,'exam_deleted',$2)", [op.id, { target_user_id: record.user_id, recordId, ...record }]);
+    return NextResponse.json({ ok: true, deleted: 1 });
+  });
 }

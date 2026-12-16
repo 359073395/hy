@@ -153,6 +153,15 @@ function ManualPageInner() {
   const [termPop, setTermPop] = useState<{ title: string; en: string; html: string } | null>(null);
   const [snapshots, setSnapshots] = useState<SnapshotDTO[]>([]);
   const [showSnapshots, setShowSnapshots] = useState(false);
+  const [savingProgress, setSavingProgress] = useState('');
+  const toggleProgress = async (chapter: ChapterDTO) => {
+    setSavingProgress(chapter.id);
+    try {
+      const { completed } = await api<{ completed: boolean }>('/api/manual/progress', { method: 'PUT', body: JSON.stringify({ chapterId: chapter.id, completed: !chapter.completed }) });
+      setData(d => d && { ...d, chapters: d.chapters.map(c => c.id === chapter.id ? { ...c, completed } : c) });
+    } catch (e) { setToast((e as Error).message); setTimeout(() => setToast(''), 4000); }
+    finally { setSavingProgress(''); }
+  };
   const [toast, setToast] = useState('');
   const [passOpen, setPassOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -478,7 +487,7 @@ function ManualPageInner() {
       const [chapterId, word] = raw.split('/');
       if (/^[0-9a-f-]{32,36}$/i.test(chapterId)) {
         const target = data.chapters.find((c) => c.id === chapterId);
-        if (!target) return;
+        if (!target) { setToast('该章节尚未解锁或已移除，请核对学习等级'); setTimeout(() => setToast(''), 4000); return; }
         setActiveModule(target.module);
         setEditChapterId(null);
         if (word) setFlashLessonId(chapterId);
@@ -508,7 +517,7 @@ function ManualPageInner() {
     // 3) 小节号 #2.12 定位到对应小节（跨模块取首个匹配）
     if (/^\d+\.\d+$/.test(raw)) {
       const target = data.chapters.find((c) => c.section_no === raw);
-      if (!target) return;
+      if (!target) { setToast('该章节尚未解锁或已移除，请核对学习等级'); setTimeout(() => setToast(''), 4000); return; }
       setActiveModule(target.module);
       setEditChapterId(null);
       setRepin(null);
@@ -1205,7 +1214,7 @@ function ManualPageInner() {
               <div className="meta-card">
                 <div className="k">覆盖范围</div>
                 <div className="v">
-                  {data.chapters.length} 个小节 · {visibleModules.size} 个模块
+                  已学 {data.chapters.filter(c => c.completed).length}/{data.chapters.length} 个小节 · {visibleModules.size} 个模块
                   <small>店铺 / 商品 / 活动 / 内容 / 达人 / 广告 / 数据 / 考核</small>
                 </div>
               </div>
@@ -1258,10 +1267,10 @@ function ManualPageInner() {
                       <h3>{m.name}</h3>
                       <p dangerouslySetInnerHTML={{ __html: m.desc }} />
                       {unlocked ? (
-                        <div className="lessons">{chs.length > 0 ? `${chs.length} 小节` : isAdmin ? '暂无章节 · 点击导入或新增' : '暂无章节 · 等待管理员补充'}</div>
+                        <div className="lessons">{chs.length > 0 ? `已学 ${chs.filter(c => c.completed).length}/${chs.length} 小节` : isAdmin ? '暂无章节 · 点击导入或新增' : '暂无章节 · 等待管理员补充'}</div>
                       ) : (
                         <div className="lock-note">
-                          <LockIcon size={12} /> 暂未解锁（按岗位权限开放）
+                          <LockIcon size={12} /> 暂未解锁 · {m.code === 'APPENDIX' ? '请联系管理员' : `需 M${Math.ceil(Number(m.code.slice(1))/2)*2}`}
                         </div>
                       )}
                     </button>
@@ -1269,7 +1278,7 @@ function ManualPageInner() {
                 })}
               </div>
               <p className="path-flow">
-                推进逻辑：<b>M1 开店</b> → <b>M2 铺货</b> → <b>M4/M5 免费流量</b> → <b>M6 付费放大</b> → <b>M7 复盘</b>，M3 活动贯穿全程；<b>M8 违规处理随时翻查</b>
+                推进逻辑：<b>M1 开店</b> → <b>M2 铺货</b> → <b>M4/M5 免费流量</b> → <b>M6 付费放大</b> → <b>M7 复盘</b>，M3 活动贯穿全程；<b>M8 违规处理与申诉</b>
               </p>
             </section>
             <p style={{ textAlign: 'center', marginTop: 56, color: 'var(--ink-3)', fontSize: 13, fontWeight: 700 }}>公司内部培训资料 · 禁止外发截图</p>
@@ -1413,6 +1422,9 @@ function ManualPageInner() {
                   <div className="lesson-title">
                     <span className="lno">{esc(c.section_no)}</span>
                     <span>{esc(c.title)}</span>
+                    {!isEditing && <button type="button" className="l-tool-btn" aria-pressed={!!c.completed} disabled={!!savingProgress} onClick={() => void toggleProgress(c)}>
+                      {savingProgress === c.id ? '保存中…' : c.completed ? '✓ 已学 · 撤销' : '标记已学'}
+                    </button>}
                     {isAdmin && !isEditing && !repin && (
                       <span className="l-tools">
                         <button type="button" className="l-tool-btn" onClick={() => enterEdit(c.id)}>
@@ -1527,7 +1539,7 @@ function ManualPageInner() {
                     {moduleChapters(m.code).map((c) => (
                       <li key={c.id} data-chapter={c.id} className={(flashLessonId === c.id || activeLesson === c.id) ? 'active' : ''} onClick={() => jumpToChapter(c.id, m.code)}>
                         <span className="toc-no">{c.section_no}</span>
-                        {c.title}
+                        {c.completed && '✓ '}{c.title}
                       </li>
                     ))}
                   </ul>

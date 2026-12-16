@@ -40,7 +40,8 @@ export interface AuthUser {
   id: string;
   name: string;
   role: 'super_admin' | 'admin' | 'employee';
-  tier: 'M2' | 'M4' | 'M6';
+  tier: 'M2' | 'M4' | 'M6' | 'M8';
+  legacy_chapters?: string[];
   status: 'active' | 'disabled';
   isAdmin?: boolean;
   isSuperAdmin?: boolean;
@@ -55,6 +56,7 @@ export interface ChapterMaterial {
 }
 
 export interface ChapterDTO {
+  completed?: boolean;
   id: string;
   module: string;
   section_no: string;

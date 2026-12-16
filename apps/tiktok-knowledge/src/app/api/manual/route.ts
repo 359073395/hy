@@ -3,6 +3,7 @@ import { getSupabaseClient } from '@/storage/database/supabase-client';
 import { getCurrentUser, canReadModule } from '@/lib/auth';
 import { getModuleAccess } from '@/lib/module-access';
 import { prependSignedUrl } from '@/lib/storage';
+import { getPool } from '@/lib/server/db';
 import { MODULES } from '@/lib/constants';
 
 const MODULE_ORDER = new Map(MODULES.map((m, i) => [m.code, i]));
@@ -31,7 +32,7 @@ export async function GET() {
   }
 
   // 锁定章节：本次请求直接不下发（含正文与素材）
-  const visible = chapters.filter((c) => canReadModule(c.module, c.is_public, user));
+  const visible = chapters.filter((c) => canReadModule(c.module, c.is_public, user, c.id));
   visible.sort((a, b) => {
     const ma = MODULE_ORDER.get(a.module) ?? 99;
     const mb = MODULE_ORDER.get(b.module) ?? 99;
@@ -39,6 +40,7 @@ export async function GET() {
     return (a.sort_order ?? 0) - (b.sort_order ?? 0);
   });
 
+  const done = new Set((await getPool().query('SELECT chapter_id FROM chapter_progress WHERE user_id=$1', [user.id])).rows.map(r => r.chapter_id));
   const result = [];
   for (const c of visible) {
     const block = blockByChapter.get(c.id);
@@ -51,6 +53,7 @@ export async function GET() {
     }));
     result.push({
       id: c.id,
+      completed: done.has(c.id),
       module: c.module,
       section_no: c.section_no,
       title: c.title,

@@ -21,14 +21,14 @@ async function serve(request: Request, context: { params: Promise<{ key: string[
   try { target = await resolveStoragePath(key); } catch { return new Response('文件路径无效', { status: 400 }); }
 
   if (!isAdmin(user)) {
-    const matches = await getPool().query<{ module: string; is_public: boolean }>(
-      `SELECT c.module, c.is_public FROM materials m JOIN chapters c ON c.id = m.chapter_id
+    const matches = await getPool().query<{ id: string; module: string; is_public: boolean }>(
+      `SELECT c.id, c.module, c.is_public FROM materials m JOIN chapters c ON c.id = m.chapter_id
        WHERE m.file_key = $1 AND m.status = 'active'
        UNION
-       SELECT c.module, c.is_public FROM content_blocks b JOIN chapters c ON c.id = b.chapter_id
+       SELECT c.id, c.module, c.is_public FROM content_blocks b JOIN chapters c ON c.id = b.chapter_id
        WHERE position($2 in b.html) > 0`, [key, fileUrl(key)],
     );
-    if (!matches.rows.some((row) => canReadModule(row.module, row.is_public, user))) return new Response('无权查看文件', { status: 403 });
+    if (!matches.rows.some((row) => canReadModule(row.module, row.is_public, user, row.id))) return new Response('无权查看文件', { status: 403 });
   }
 
   const contentType = CONTENT_TYPES[path.extname(target).toLowerCase()];

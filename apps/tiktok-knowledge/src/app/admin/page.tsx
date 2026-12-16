@@ -10,6 +10,12 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { validateMemberToken } from '@/lib/passphrase';
 
 interface Member {
+  learned: number;
+  accessible: number;
+  legacy: number;
+  earned: string;
+  pending_reviews: number;
+  open_papers: number;
   id: string;
   name: string;
   role: string;
@@ -19,7 +25,7 @@ interface Member {
   token?: string | null;
   tokenCustom?: string | null;
 }
-interface ExamDef { id: string; code: string; name: string; scope: string; pass_score: number; }
+interface ExamDef { required_tier: string; target_tier: string; id: string; code: string; name: string; scope: string; pass_score: number; }
 interface BankSummary { exams: number; questions: number; }
 interface BankQuestion {
   id: string;
@@ -80,7 +86,7 @@ interface LibItem {
   created_at: string;
 }
 
-const TIERS = ['M2', 'M4', 'M6'];
+const TIERS = ['M2', 'M4', 'M6', 'M8'];
 const ROLES = ['employee', 'admin', 'super_admin'];
 const STATUS_TEXT: Record<string, string> = { pending: '待开始', in_progress: '进行中', obj_passed: '客观达标·待实操', failed: '未通过', passed: '已通过' };
 
@@ -204,6 +210,9 @@ export default function AdminPage() {
   const [membersSyncedAt, setMembersSyncedAt] = useState('');
   const membersRequest = useRef(0);
   const membersRequestPending = useRef(false);
+  const [queue, setQueue] = useState({ page: 1, pages: 1, total: 0, pendingCount: 0, byUser: {} as Record<string,number>, pending: false });
+  const queueRequest = useRef(0);
+  const [granting, setGranting] = useState(false);
   const [records, setRecords] = useState<RecordRow[]>([]);
   const [rps, setRps] = useState<RPItem[]>([]);
   const [lib, setLib] = useState<LibItem[]>([]);
@@ -307,14 +316,16 @@ export default function AdminPage() {
     };
   }, [isAdminRole, tab, busy, tokenMember, loadMembers]);
 
-  const loadRecords = useCallback(async () => {
+  const loadRecords = async (page = queue.page, pending = queue.pending) => {
+    const seq = ++queueRequest.current;
     try {
-      const r = await api<{ records: RecordRow[] }>('/api/exams/records?all=1');
-      setRecords(r.records);
-    } catch (e) {
-      setToast((e as Error).message);
-    }
-  }, []);
+      const r = await api<Omit<typeof queue, 'pending'> & { records: RecordRow[] }>(`/api/exams/records?all=1&page=${page}&pending=${Number(pending)}`);
+      if (seq !== queueRequest.current) return;
+      const { records, ...stats } = r;
+      setRecords(records);
+      setQueue({ ...stats, pending });
+    } catch (e) { setToast((e as Error).message); }
+  };
   const loadRP = useCallback(async () => {
     try {
       const r = await api<{ materials: RPItem[] }>('/api/admin/materials/re-pending');
@@ -460,6 +471,13 @@ export default function AdminPage() {
   };
 
   const patchMember = async (id: string, body: Record<string, unknown>) => {
+    if (body.tier || body.revokeLegacy) {
+      const name = members.find(m => m.id === id)?.name;
+      const action = body.tier ? `调整至 ${body.tier}（保留旧版公开章）` : '收回旧版 M7、M8 公开章豁免，改按等级阅读';
+      const reason = window.prompt(`${name}：${action}。请填写原因（手动授权、免前置、历史补发或收回）`);
+      if (!reason?.trim()) return;
+      body.reason = reason;
+    }
     try {
       await api(`/api/admin/users/${id}`, { method: 'PATCH', body: JSON.stringify(body) });
       await loadMembers();
@@ -485,6 +503,33 @@ export default function AdminPage() {
     } catch (e) {
       setToast((e as Error).message);
     }
+  };
+
+  const learning = (m: Member) => m.role === 'employee' && <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+    <span>已学 {m.learned}/{m.accessible} · 在考 {m.open_papers} · 待审 {m.pending_reviews}</span>
+    {m.earned > m.tier && <button className="text-amber-700 underline" onClick={() => patchMember(m.id, { tier: m.earned })}>历史成绩可至 {m.earned} · 核对补发</button>}
+    {m.earned < m.tier && <span>授权高于考核等级 {m.earned}</span>}
+    {!!m.legacy && <button className="text-indigo-700 underline" onClick={() => patchMember(m.id, { revokeLegacy: true })}>旧版保留 {m.legacy} 章 · 收回豁免</button>}
+  </div>;
+
+  const grant = async () => {
+    if (!assignExam || !assignUser || granting) return setToast('请选择考核与成员');
+    const quantity = Number(window.prompt('用完后可追加 1–10 次，不删除成绩。请输入次数：', '1'));
+    if (!quantity) return;
+    const reason = window.prompt(`为「${members.find(m => m.id === assignUser)?.name}」的「${exams.find(e => e.id === assignExam)?.name}」追加 ${quantity} 次，请填写原因`);
+    if (!reason?.trim()) return;
+    setGranting(true);
+    try {
+      // crypto.randomUUID isn't available on HTTP LAN sites.
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      bytes[6] = (bytes[6] & 15) | 64;
+      bytes[8] = (bytes[8] & 63) | 128;
+      const requestId = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('').replace(/^(.{8})(.{4})(.{4})(.{4})(.*)$/, '$1-$2-$3-$4-$5');
+      await api(`/api/admin/exams/${assignExam}/grant`, { method: 'POST', body: JSON.stringify({ userId: assignUser, quantity, reason, requestId }) });
+      setToast(`已追加 ${quantity} 次，员工可自行补考`);
+      await loadRecords();
+    } catch (e) { setToast((e as Error).message); }
+    finally { setGranting(false); }
   };
 
   const assign = async () => {
@@ -532,10 +577,10 @@ export default function AdminPage() {
   const clearUserRecords = async () => {
     const m = members.find((x) => x.id === clearUserId);
     if (!m) { setToast('请先选择成员'); return; }
-    const cnt = records.filter((r) => r.user_id === m.id).length;
+    const cnt = queue.byUser[m.id] ?? 0;
     if (!window.confirm(`确认清空「${m.name}」的全部考核记录（共 ${cnt} 条）？\n\n此操作不可恢复，仅删除考试记录、不影响账号与当前权限。`)) return;
     try {
-      const r = await api<{ deleted: number; name: string }>('/api/admin/exams/records/clear', { method: 'POST', body: JSON.stringify({ userId: m.id }) });
+      const r = await api<{ deleted: number; name: string }>('/api/admin/exams/records/clear', { method: 'POST', body: JSON.stringify({ userId: m.id, expectedCount: cnt }) });
       setToast(`已清空「${r.name ?? m.name}」${r.deleted} 条记录`);
       loadRecords();
     } catch (e) {
@@ -548,11 +593,12 @@ export default function AdminPage() {
     const em = nameOf(r);
     const tip = status === 'passed'
       ? `确认将「${nm}」的「${em}」实操判定为【通过】？客观+实操双达标后该成员将获得对应权限。`
-      : `确认将「${nm}」的「${em}」实操判定为【不通过】？其权限将被回收至 M2，且不可撤销。`;
+      : `确认将「${nm}」的「${em}」实操判定为【不通过】？保留当前学习权限，本次判定不可撤销。`;
     if (!window.confirm(`${tip}\n\n此操作立即生效，请核对简述题作答后再确认。`)) return;
     try {
       await api(`/api/admin/exams/records/${r.id}/practical`, { method: 'POST', body: JSON.stringify({ status }) });
       setToast('已判定');
+      void loadMembers();
       loadRecords();
     } catch (e) {
       setToast((e as Error).message);
@@ -709,7 +755,7 @@ export default function AdminPage() {
                 <div key={m.id} data-member-id={m.id} className="rounded-xl border border-slate-200 bg-white p-3">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="text-sm font-medium text-slate-800">{m.name}{(isSuper || m.role === 'employee') && <button onClick={() => void renameMember(m)} className="ml-2 text-xs text-indigo-600">改名</button>}</div>
+                      <div className="text-sm font-medium text-slate-800">{m.name}{(isSuper || m.role === 'employee') && <button onClick={() => void renameMember(m)} className="ml-2 text-xs text-indigo-600">改名</button>}{learning(m)}</div>
                       <div className="mt-0.5 text-[11px] text-slate-400">{m.role === 'super_admin' ? '超管' : m.role === 'admin' ? '管理员' : '员工'} · {m.tier}</div>
                     </div>
                     <button disabled={!isSuper && m.role !== 'employee'} onClick={() => patchMember(m.id, { status: m.status === 'active' ? 'disabled' : 'active' })} className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] ${m.status === 'active' ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'}`}>
@@ -759,7 +805,7 @@ export default function AdminPage() {
                 <tbody>
                   {members.map((m) => (
                     <tr key={m.id} data-member-id={m.id} className="border-b border-slate-50 hover:bg-slate-50/50">
-                      <td className="px-4 py-2">{m.name}{(isSuper || m.role === 'employee') && <button onClick={() => void renameMember(m)} className="ml-2 text-xs text-indigo-600">改名</button>}</td>
+                      <td className="px-4 py-2">{m.name}{(isSuper || m.role === 'employee') && <button onClick={() => void renameMember(m)} className="ml-2 text-xs text-indigo-600">改名</button>}{learning(m)}</td>
                       <td className="px-3 py-2">
                         {isSuper ? (
                           <select value={m.role} onChange={(e) => patchMember(m.id, { role: e.target.value })} className="rounded border border-slate-200 px-1.5 py-1 text-xs">
@@ -811,27 +857,36 @@ export default function AdminPage() {
           <div className="space-y-4">
             <div className="rounded-xl border border-slate-200 bg-white p-4">
               <h3 className="mb-3 text-sm font-semibold text-slate-800">对员工发起考核</h3>
+              <p className="mb-3 text-xs text-slate-500">先开放教材，再安排首考。每门正考 1 次、补考 3 次；用完后可追加。管理员可在成员管理中直接调整等级。</p>
               <div className="grid gap-2 sm:grid-cols-3">
                 <select value={assignExam} onChange={(e) => setAssignExam(e.target.value)} className="rounded-md border border-slate-300 px-2 py-2 text-sm">
                   <option value="">选择考核</option>
-                  {exams.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
+                  {exams.map((e) => <option key={e.id} value={e.id}>{e.name} · {e.required_tier} → {e.target_tier}</option>)}
                 </select>
                 <select value={assignUser} onChange={(e) => setAssignUser(e.target.value)} className="rounded-md border border-slate-300 px-2 py-2 text-sm">
                   <option value="">选择成员</option>
-                  {members.filter((m) => m.role === 'employee').map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+                  {members.filter((m) => m.role === 'employee').map((m) => <option key={m.id} value={m.id} disabled={m.status !== 'active' || m.tier < (exams.find(e => e.id === assignExam)?.required_tier ?? '')}>{m.name} · {m.tier}</option>)}
                 </select>
-                <button onClick={assign} className="rounded-md bg-[#5B6CFF] py-2 text-sm text-white hover:bg-[#4a5ae0]">发起考核</button>
+                <div className="flex gap-2"><button onClick={assign} className="rounded-md bg-[#5B6CFF] py-2 text-sm text-white hover:bg-[#4a5ae0]">发起考核</button>
+                <button disabled={granting} className="rounded-md border border-indigo-200 px-3 text-sm text-indigo-700" onClick={grant}>追加补考</button></div>
               </div>
               <div className="mt-3 grid gap-2 border-t border-slate-100 pt-3 sm:grid-cols-[1fr_auto] sm:items-center">
                 <select value={clearUserId} onChange={(e) => setClearUserId(e.target.value)} className="rounded-md border border-slate-300 px-2 py-2 text-sm">
                   <option value="">选择要清空考核记录的成员</option>
-                  {members.filter((m) => m.role === 'employee').map((m) => <option key={m.id} value={m.id}>{m.name}（{records.filter((r) => r.user_id === m.id).length} 条）</option>)}
+                  {members.filter((m) => m.role === 'employee').map((m) => <option key={m.id} value={m.id}>{m.name}（{queue.byUser[m.id] ?? 0} 条）</option>)}
                 </select>
                 <button onClick={clearUserRecords} className="rounded-md border border-rose-300 bg-rose-50 px-4 py-2 text-sm font-medium text-rose-600 hover:bg-rose-100">清空该成员记录</button>
               </div>
             </div>
+            <div className="flex flex-wrap items-center gap-4 text-sm text-slate-600">
+              <button className="text-indigo-700" onClick={() => void loadRecords(1, !queue.pending)}>{queue.pending ? '查看全部' : `只看待判定（${queue.pendingCount}）`}</button>
+              <span>共 {queue.total} 条 · 第 {queue.page}/{queue.pages} 页</span>
+              <button disabled={queue.page <= 1} className="disabled:opacity-40" onClick={() => void loadRecords(queue.page-1)}>上一页</button>
+              <button disabled={queue.page >= queue.pages} className="disabled:opacity-40" onClick={() => void loadRecords(queue.page+1)}>下一页</button>
+              <button onClick={() => void loadRecords()}>刷新</button>
+            </div>
             {(() => {
-              const judgingCount = records.filter((r) => r.status === 'obj_passed').length;
+              const judgingCount = queue.pendingCount;
               return judgingCount > 0 ? (
                 <div className="flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-[13px] text-amber-800">
                   <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-amber-500" />

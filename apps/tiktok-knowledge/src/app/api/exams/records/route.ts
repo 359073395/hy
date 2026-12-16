@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { withTransaction } from '@/lib/server/db';
+import { type ExamQuestion } from '@/lib/server/exams';
 import { getCurrentUser, isAdmin } from '@/lib/auth';
 import { pickExamQuestions } from '@/lib/exam-utils';
 
@@ -13,65 +14,35 @@ export async function GET(req: Request) {
 
   const url = new URL(req.url);
   const all = url.searchParams.get('all') === '1';
-  const client = getSupabaseClient();
-
-  if (all && isAdmin(user)) {
-    const { data, error } = await client
-      .from('exam_records')
-      .select('id, exam_id, user_id, status, score, practical_status, started_at, submitted_at, created_at, answers, question_snapshot, exams(code,name), users(name)')
-      .order('created_at', { ascending: false })
-      .limit(500);
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    const rows = (data ?? []) as Array<Record<string, unknown>>;
-
-    // 待判定的记录补充简述题题面 + 员工作答，便于管理员判定
-    // 简述题按各记录 id 抽样，保证与考生实际作答的那道简述题一致
-    const judgeRows = rows.filter((r) => r.status === 'obj_passed');
-    const judgeExams = [...new Set(judgeRows.map((r) => r.exam_id as string))];
-    const pracByExam = new Map<string, Array<{ id: string; exam_id: string; question_text: string }>>();
-    if (judgeExams.length > 0) {
-      const { data: pracQs } = await client
-        .from('questions')
-        .select('id, exam_id, question_text')
-        .eq('qtype', 'practical')
-        .in('exam_id', judgeExams);
-      (pracQs ?? []).forEach((q: { id: string; exam_id: string; question_text: string }) => {
-        if (!pracByExam.has(q.exam_id)) pracByExam.set(q.exam_id, []);
-        pracByExam.get(q.exam_id)!.push(q);
-      });
-    }
-    const enriched: Array<Record<string, unknown>> = rows.map((r) => {
-      if (r.status !== 'obj_passed') return r;
-      const examPracs = pracByExam.get(r.exam_id as string) ?? [];
-      const answers = (r.answers ?? {}) as Record<string, string>;
-      const answerKeys = new Set(Object.keys(answers));
-      // 从 answer 键反查考生实际作答的那道简述题（避免"现抽题"依赖数组顺序导致题 id 对不上）
-      const answeredPrac =
-        examPracs.find((q) => answerKeys.has(q.id)) ??
-        pickExamQuestions(examPracs as unknown as Array<{ id: string; qtype: string }>, r.id as string).practical?.[0];
-      const snapshot = r.question_snapshot as Array<{ id: string; qtype: string; question_text: string; explanation?: string }> | null;
-      const pq = snapshot?.find((q) => q.qtype === 'practical') ?? answeredPrac as { id: string; question_text: string; explanation?: string } | undefined;
-      return {
-        ...r,
-        practical_question: pq?.question_text ?? null,
-        practical_reference: pq?.explanation ?? null,
-        practical_answer: pq ? (answers[pq.id] ?? '') : '',
-      };
+  const admin = all && isAdmin(user);
+  const pending = admin && url.searchParams.get('pending') === '1';
+  const pageSize = 50;
+  const requested = Math.max(1, Number.parseInt(url.searchParams.get('page') ?? '', 10) || 1);
+  return withTransaction(async db => {
+    await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+    const counts = admin ? (await db.query(`SELECT user_id,count(*)::int AS n,
+      count(*) FILTER(WHERE status='obj_passed')::int AS pending FROM exam_records GROUP BY user_id`)).rows : [];
+    const pendingCount = counts.reduce((sum, c) => sum + c.pending, 0);
+    const total = pending ? pendingCount : counts.reduce((sum,c) => sum + c.n, 0);
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(requested, pages);
+    const { rows } = await db.query(`SELECT r.id,r.exam_id,r.user_id,r.status,r.score,r.practical_status,r.started_at,r.submitted_at,r.created_at,
+      json_build_object('code',e.code,'name',e.name) AS exams, json_build_object('name',u.name) AS users,
+      CASE WHEN $1 AND r.status='obj_passed' THEN r.answers END AS answers,
+      CASE WHEN $1 AND r.status='obj_passed' THEN r.question_snapshot END AS snapshot
+      FROM exam_records r JOIN exams e ON e.id=r.exam_id JOIN users u ON u.id=r.user_id
+      WHERE ($1 OR r.user_id=$2) AND (NOT $3 OR r.status='obj_passed')
+      ORDER BY ($1 AND r.status='obj_passed') DESC,r.created_at DESC,r.id DESC LIMIT $4 OFFSET $5`,
+    [admin, user.id, pending, admin ? pageSize : null, (page - 1) * pageSize]);
+    const missing = rows.filter(r => admin && r.status === 'obj_passed' && !r.snapshot).map(r => r.exam_id);
+    const fallback = missing.length ? (await db.query('SELECT * FROM questions WHERE exam_id=ANY($1::uuid[]) ORDER BY sort_order,id', [missing])).rows : [];
+    const records = rows.map(({ snapshot, answers, ...r }) => {
+      if (!admin || r.status !== 'obj_passed') return r;
+      const bank = fallback.filter(q => q.exam_id === r.exam_id);
+      const q = snapshot?.find((q: ExamQuestion) => q.qtype === 'practical') ??
+        bank.find(q => q.qtype === 'practical' && Object.hasOwn(answers ?? {}, q.id)) ?? pickExamQuestions(bank, r.id).practical[0];
+      return { ...r, practical_question: q?.question_text, practical_reference: q?.explanation, practical_answer: answers?.[q?.id] ?? '' };
     });
-    // 待判定置顶，其余按创建时间倒序
-    enriched.sort((a, b) => {
-      const wa = a.status === 'obj_passed' ? 0 : 1;
-      const wb = b.status === 'obj_passed' ? 0 : 1;
-      if (wa !== wb) return wa - wb;
-      return String(b.created_at ?? '').localeCompare(String(a.created_at ?? ''));
-    });
-    return NextResponse.json({ records: enriched.map(({ question_snapshot: _snapshot, ...record }) => record) });
-  }
-
-  const { data } = await client
-    .from('exam_records')
-    .select('id, exam_id, status, score, practical_status, started_at, submitted_at, created_at, exams(code,name)')
-    .eq('user_id', user.id)
-    .order('created_at', { ascending: false });
-  return NextResponse.json({ records: data ?? [] });
+    return NextResponse.json({ records, ...(admin ? { page, pages, total, pendingCount, byUser: Object.fromEntries(counts.map(c => [c.user_id,c.n])) } : {}) });
+  });
 }

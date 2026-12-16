@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { getCurrentUser, isAdmin } from '@/lib/auth';
 import { isAnswerCorrect, answerToText } from '@/lib/exam-utils';
 import { withTransaction } from '@/lib/server/db';
-import { lockExamRecord, snapshotQuestions, ExamError } from '@/lib/server/exams';
+import { type ExamQuestion, lockExamRecord, snapshotQuestions, ExamError } from '@/lib/server/exams';
 
 function failure(error: unknown) {
   console.error('[exam-record]', error);
@@ -18,13 +18,14 @@ export async function GET(_req: Request, ctx: { params: Promise<{ recordId: stri
       const record = await lockExamRecord(db, recordId);
       if (record.user_id !== user.id && !isAdmin(user)) throw new ExamError('无权限', 403);
       const sampled = await snapshotQuestions(db, record);
-      if (!record.started_at && record.status === 'pending') {
+      if (record.user_id === user.id && !record.started_at && record.status === 'pending') {
         await db.query("UPDATE exam_records SET started_at=now(),status='in_progress' WHERE id=$1", [recordId]);
         record.status = 'in_progress';
       }
       const questions = sampled.map((q) => ({ id: q.id, qtype: q.qtype, question_text: q.question_text, options: q.options, sort_order: q.sort_order, has_objective: q.answer != null, ...(isAdmin(user) ? { answer: q.answer } : {}) }));
       const { question_snapshot: _snapshot, ...publicRecord } = record;
-      return { record: publicRecord, questions };
+      const submitted = !['pending', 'in_progress'].includes(record.status);
+      return { record: publicRecord, questions, result: submitted ? result(sampled, record.answers ?? {}, record.status, record.score ?? 0) : null };
     });
     return NextResponse.json(data);
   } catch (error) { return failure(error); }
@@ -50,9 +51,21 @@ export async function POST(req: Request, ctx: { params: Promise<{ recordId: stri
       const score = objective.length ? Math.round(correct / objective.length * 100) : 0;
       const passedObj = score >= 80;
       await db.query("UPDATE exam_records SET status=$2,score=$3,practical_status='pending',submitted_at=now(),answers=$4 WHERE id=$1", [recordId, passedObj ? 'obj_passed' : 'failed', score, JSON.stringify(answers)]);
-      if (!passedObj) await db.query("UPDATE users SET tier='M2' WHERE id=$1", [record.user_id]);
-  // 构造逐题解析（交卷后展示给考生：题干/题型/我的答案/正确答案/对错/解释）
-  const review = sampled.map((q) => {
+      const status = passedObj ? 'obj_passed' : 'failed';
+      return { ok: true, ...result(sampled, answers, status, score) };
+    });
+    return NextResponse.json(data);
+  } catch (error) { return failure(error); }
+}
+
+function result(sampled: ExamQuestion[], answers: Record<string, string>, status: string, score: number) {
+  const message = status === 'passed' ? '考核已通过，可返回手册查看已开放课程' : status === 'obj_passed'
+    ? '客观题已达标，等待管理员判定简述题' : score >= 80 ? '简述题未通过，保留学习权限' : '客观题未达标，无需判定简述题，保留学习权限';
+  return { score, status, passed_obj: score >= 80, message, review: reviewAnswers(sampled, answers, status) };
+}
+
+function reviewAnswers(sampled: ExamQuestion[], answers: Record<string, string>, status: string) {
+  return sampled.map((q) => {
     const isObj = q.qtype !== 'practical';
     const mine = answers[q.id] ?? '';
     let myText = mine;
@@ -72,16 +85,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ recordId: stri
       options: q.options,
       my_answer: mine,
       my_answer_text: myText,
-      correct_answer: q.answer,
+      correct_answer: isObj ? q.answer : null,
       correct_answer_text: correctText,
-      explanation: q.explanation,
+      explanation: isObj || status === 'passed' ? q.explanation : null,
       is_correct: isCorrect,
     };
   });
-
-
-      return { ok: true, score, passed_obj: passedObj, status: passedObj ? 'obj_passed' : 'failed', message: passedObj ? '客观题已达标，等待管理员判定简述题' : '客观题未达标，阅读权限已调整至M2', review };
-    });
-    return NextResponse.json(data);
-  } catch (error) { return failure(error); }
 }

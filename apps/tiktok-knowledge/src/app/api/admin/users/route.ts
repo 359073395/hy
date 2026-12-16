@@ -1,26 +1,34 @@
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { EXAM_DEFS } from '@/lib/constants';
+import { canReadModule } from '@/lib/module-access';
 import { getCurrentUser, isAdmin, isSuperAdmin } from '@/lib/auth';
 import { getAllUserTokens } from '@/lib/server/bootstrap-utils';
-import { withTransaction } from '@/lib/server/db';
+import { getPool, withTransaction } from '@/lib/server/db';
 import { insertMember, memberInputSchema } from '@/lib/server/members';
 
 export async function GET() {
   const user = await getCurrentUser();
   if (!user || !isAdmin(user)) return NextResponse.json({ error: '无权限' }, { status: 403 });
 
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('users')
-    .select('id, name, role, tier, status, created_at')
-    .order('created_at', { ascending: false });
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-
+  const db = getPool();
+  const [{ rows: data }, { rows: chapters }] = await Promise.all([
+    db.query(`SELECT id,name,role,tier,status,created_at,legacy_chapters,
+      ARRAY(SELECT chapter_id FROM chapter_progress p WHERE p.user_id=u.id) AS done,
+      ARRAY(SELECT e.code FROM exam_records r JOIN exams e ON r.exam_id=e.id WHERE r.user_id=u.id AND r.status='passed') AS passed,
+      (SELECT count(*) FROM exam_records r WHERE r.user_id=u.id AND r.status='obj_passed')::int AS pending_reviews,
+      (SELECT count(*) FROM exam_records r WHERE r.user_id=u.id AND r.status IN ('pending','in_progress'))::int AS open_papers
+      FROM users u ORDER BY created_at DESC`),
+    db.query('SELECT id,module,is_public FROM chapters'),
+  ]);
   // 附加令牌明文（原始+自定义，仅管理员后台可见；员工账号自己看不到他人令牌）
   const tokens = await getAllUserTokens();
   const users = (data ?? []).map((u) => {
     const t = isSuperAdmin(user) || u.role === 'employee' || u.id === user.id ? tokens.get(u.id) : undefined;
-    return { ...u, token: t?.token ?? null, tokenCustom: t?.tokenCustom ?? null };
+    const { done, passed, legacy_chapters, ...member } = u;
+    const visible = chapters.filter(c => canReadModule(c.module, c.is_public, u, c.id));
+    const earned = EXAM_DEFS.filter(e => passed.includes(e.code)).at(-1)?.targetTier ?? 'M2';
+    const completed = new Set(done);
+    return { ...member, legacy: legacy_chapters.length, earned, learned: visible.filter(c => completed.has(c.id)).length, accessible: visible.length, token: t?.token ?? null, tokenCustom: t?.tokenCustom ?? null };
   });
 
   return NextResponse.json({ users }, { headers: { 'Cache-Control': 'no-store' } });

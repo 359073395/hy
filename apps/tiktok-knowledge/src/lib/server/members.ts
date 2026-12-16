@@ -6,7 +6,7 @@ export const memberInputSchema = z.object({
   name: z.string().trim().max(128).default(''),
   token: z.string().trim().max(128).optional(),
   role: z.enum(['employee', 'admin', 'super_admin']).default('employee'),
-  tier: z.enum(['M2', 'M4', 'M6']).default('M2'),
+  tier: z.enum(['M2', 'M4', 'M6', 'M8']).default('M2'),
 });
 
 export type MemberInput = z.infer<typeof memberInputSchema>;

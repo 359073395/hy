@@ -10,7 +10,7 @@ export async function runDataBootstrap(): Promise<void> {
     await client.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
       version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
     )`);
-    for (const version of ['001', '002', '003']) {
+    for (const version of ['001', '002', '003', '004']) {
       const applied = await client.query('SELECT 1 FROM schema_migrations WHERE version = $1', [version]);
       if (applied.rowCount === 0) {
         const sql = await readFile(path.join(process.cwd(), `deploy/migrations/${version}.sql`), 'utf8');

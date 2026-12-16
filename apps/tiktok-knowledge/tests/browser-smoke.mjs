@@ -233,6 +233,15 @@ try {
   assert.equal(await page.locator('textarea').count(), 1);
   assert.ok(await page.locator('input[type=radio]').count() > 20);
   await page.screenshot({ path: 'test-results/retake.png', fullPage: true });
+  await page.getByPlaceholder('在此填写实操说明…').fill('CI saved draft');
+  await page.getByRole('button', { name: '← 返回考核列表' }).click();
+  await page.reload();
+  await page.getByRole('button', { name: '继续答题' }).click();
+  assert.equal(await page.getByPlaceholder('在此填写实操说明…').inputValue(), 'CI saved draft');
+  await page.getByRole('button', { name: '交卷', exact: true }).click();
+  await page.getByRole('heading', { name: '答卷回顾' }).waitFor();
+  await page.getByText('我的答案：CI saved draft', { exact: false }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '交卷', exact: true }).count(), 0);
   // An employee can open the dedicated administrator login and switch sessions.
   await page.evaluate(token => sessionStorage.setItem('manual-last-token', token), state.retakeToken);
   await page.goto(base + '/admin/login#unused-login-hash');
