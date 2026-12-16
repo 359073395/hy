@@ -169,16 +169,36 @@ download_release() {
         die "下载内容不是有效安装脚本，现有服务保持运行。"
 }
 
-bundle_images_available() {
+images_for_host() {
     local image expected_platform image_platform
     case "$(uname -m)" in
         x86_64|amd64) expected_platform=linux/amd64 ;;
         aarch64|arm64) expected_platform=linux/arm64 ;;
         *) return 1 ;;
     esac
-    for image in "$RELEASE_IMAGE" postgres:17-alpine postgrest/postgrest:v16.5; do
+    for image in "$@"; do
         image_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image" 2>/dev/null) || return 1
         [ "$image_platform" = "$expected_platform" ] || return 1
+    done
+}
+
+bundle_images_available() {
+    images_for_host "$RELEASE_IMAGE" postgres:17-alpine postgrest/postgrest:v16.5
+}
+
+can_reuse_dependencies() {
+    local service image container current tagged
+    [ "${ACTION:-}" = --update ] && [ "${TIKTOK_FULL_UPDATE:-0}" = 0 ] || return 1
+    images_for_host postgres:17-alpine postgrest/postgrest:v16.5 || return 1
+    # A locally retagged image must not silently replace the running database.
+    for service in db rest; do
+        if [ "$service" = db ]; then image=postgres:17-alpine; else image=postgrest/postgrest:v16.5; fi
+        grep -Fxq "    image: $image" "$WORK_DIR/compose.yaml" || return 1
+        container=$(compose ps -q "$service") || return 1
+        [ -n "$container" ] || return 1
+        current=$(docker inspect --format '{{.Image}}' "$container") || return 1
+        tagged=$(docker image inspect --format '{{.Id}}' "$image") || return 1
+        [ -n "$current" ] && [ "$current" = "$tagged" ] || return 1
     done
 }
 
@@ -193,11 +213,12 @@ fetch_bundle_file() {
 }
 
 load_image_bundle() {
-    local architecture stem manifest expected file actual archive
+    local architecture prefix stem manifest expected file actual
+    local -a parts=()
     [ "$RELEASE_IMAGE" = "ghcr.io/359073395/tiktok-knowledge:$RELEASE_VERSION" ] || {
         printf '完整镜像包仅支持该版本的官方应用镜像，请取消自定义 TIKTOK_IMAGE。\n' >&2; return 1;
     }
-    if bundle_images_available; then
+    if [ "${TIKTOK_FULL_UPDATE:-0}" = 0 ] && bundle_images_available; then
         printf '该版本应用、PostgreSQL 和 PostgREST 镜像已在本机，跳过镜像包下载。\n'
         return 0
     fi
@@ -206,9 +227,20 @@ load_image_bundle() {
         aarch64|arm64) architecture=arm64 ;;
         *) printf '完整镜像包仅支持 amd64 和 arm64。\n' >&2; return 1 ;;
     esac
-    stem="tiktok-knowledge-$RELEASE_VERSION-linux-$architecture-full"
+    prefix="tiktok-knowledge-$RELEASE_VERSION-linux-$architecture"
+    stem="$prefix-full"
+    if can_reuse_dependencies; then
+        if fetch_bundle_file "$prefix-app.sha256" "$WORK_DIR/$prefix-app.sha256" 120; then
+            stem="$prefix-app"
+            printf '复用当前 PostgreSQL 和 PostgREST，仅下载应用升级包。\n'
+        else
+            printf '未取得应用升级清单，改用完整镜像包。\n' >&2
+        fi
+    fi
     manifest="$WORK_DIR/$stem.sha256"
-    fetch_bundle_file "$stem.sha256" "$manifest" 120 || return 1
+    if [ "$stem" = "$prefix-full" ]; then
+        fetch_bundle_file "$stem.sha256" "$manifest" 120 || return 1
+    fi
     # Accept only this version/architecture's consecutively numbered parts, never paths.
     python3 - "$manifest" "$stem" "$WORK_DIR/bundle-parts" <<'PY' || return 1
 import pathlib, re, sys
@@ -228,21 +260,19 @@ try:
     with open(output, 'w', encoding='utf-8', newline='\n') as stream:
         stream.write(''.join(normalized))
 except (OSError, UnicodeError, ValueError) as error:
-    print(f'完整镜像包清单无效：{error}。', file=sys.stderr)
+    print(f'镜像包清单无效：{error}。', file=sys.stderr)
     sys.exit(1)
 PY
-    archive="$WORK_DIR/$stem.tar.gz"
-    : > "$archive"
     while IFS=$'\t' read -r expected file; do
         fetch_bundle_file "$file" "$WORK_DIR/$file" 1800 || return 1
         actual=$(sha256sum "$WORK_DIR/$file" | cut -d ' ' -f 1) || return 1
         [ "$actual" = "$expected" ] || { printf '镜像分块 SHA256 校验失败：%s。\n' "$file" >&2; return 1; }
-        cat "$WORK_DIR/$file" >> "$archive" || return 1
-        rm -f -- "$WORK_DIR/$file"
+        parts+=("$WORK_DIR/$file")
     done < "$WORK_DIR/bundle-parts"
-    printf '完整镜像包校验通过，正在导入应用、PostgreSQL 和 PostgREST...\n'
-    docker load --input "$archive" || return 1
-    bundle_images_available || { printf '完整镜像包未包含所需版本和架构的全部三个镜像。\n' >&2; return 1; }
+    printf '镜像包校验通过，正在导入 Docker...\n'
+    cat -- "${parts[@]}" | docker load || return 1
+    rm -f -- "${parts[@]}" || return 1
+    bundle_images_available || { printf '镜像导入后缺少所需版本或架构的镜像。\n' >&2; return 1; }
 }
 
 prepare_dependency_images() {
@@ -273,6 +303,7 @@ pull_application_image() {
     actual=$(sha256sum "$WORK_DIR/$asset" | cut -d ' ' -f 1)
     [ "${expected,,}" = "$actual" ] || { printf '发布包 SHA256 校验失败。\n' >&2; return 1; }
     docker load --input "$WORK_DIR/$asset" || return 1
+    rm -f -- "$WORK_DIR/$asset" || return 1
     docker image inspect "$RELEASE_IMAGE" >/dev/null 2>&1
 }
 

@@ -492,9 +492,14 @@ curl() {
 docker() {
     printf '%s\n' "$*" >> "$TEST_ROOT/domestic-docker"
     case "$1" in
-        image) [ -f "$TEST_ROOT/bundle-loaded" ] || return 1; printf '%s\n' "${MOCK_BUNDLE_PLATFORM:-linux/amd64}" ;;
+        image)
+            if [[ "$5" == ghcr.io/* || "${MOCK_RUNNING_DEPS:-0}" != 1 ]]; then
+                [ -f "$TEST_ROOT/bundle-loaded" ] || return 1
+            fi
+            if [ "$4" = '{{.Id}}' ]; then printf '%s\n' "${MOCK_TAGGED_ID:-sha256:old-image-id}"
+            else printf '%s\n' "${MOCK_BUNDLE_PLATFORM:-linux/amd64}"; fi ;;
         load)
-            cmp "$3" "$TEST_ROOT/expected-full-archive" || return 1
+            cmp - "$TEST_ROOT/expected-${MOCK_ARCHIVE:-full}-archive" || return 1
             touch "$TEST_ROOT/bundle-loaded" ;;
         inspect) printf 'sha256:old-image-id\n' ;;
         *) printf 'Unexpected Docker command: %s\n' "$*" >&2; return 1 ;;
@@ -504,6 +509,7 @@ compose() {
     printf '%s\n' "$*" >> "$TEST_ROOT/domestic-compose"
     case "$*" in
         *pull\ db*|pull*) return 1 ;;
+        'ps -q db'|'ps -q rest') printf 'existing-%s\n' "$3" ;;
         *pg_dump*) cat "$TEST_ROOT/domestic-database" ;;
     esac
     return 0
@@ -550,6 +556,44 @@ assert_equal github "$DOWNLOAD_SOURCE"
 configure_downloads
 assert_equal gitee "$DOWNLOAD_SOURCE"
 
+# A real version change reuses running dependencies, but never accepts corrupt app bytes.
+(
+    MOCK_RUNNING_DEPS=1
+    MOCK_ARCHIVE=app
+    small="${stem%-full}-app"
+    printf 'only the new web app' > "$TEST_ROOT/expected-app-archive"
+    cp "$TEST_ROOT/expected-app-archive" "$TEST_ROOT/bundle-origin/$small.tar.gz.part-000"
+    (cd "$TEST_ROOT/bundle-origin" && sha256sum "$small.tar.gz.part-000" > "$small.sha256")
+    rm -f "$TEST_ROOT/bundle-loaded"
+    : > "$TEST_ROOT/domestic-downloads"
+    deploy >/dev/null
+    grep -Fq "$small.tar.gz.part-000" "$TEST_ROOT/domestic-downloads"
+    if grep -Fq "$stem" "$TEST_ROOT/domestic-downloads"; then exit 1; fi
+    [ ! -e "$WORK_DIR/$small.tar.gz.part-000" ]
+    cmp "$APP_DIR/.env" "$TEST_ROOT/domestic-saved-env"
+    cleanup
+
+    rm -f "$TEST_ROOT/bundle-loaded"
+    printf 'broken' > "$TEST_ROOT/bundle-origin/$small.tar.gz.part-000"
+    : > "$TEST_ROOT/domestic-docker"
+    : > "$TEST_ROOT/domestic-downloads"
+    if (deploy) > "$TEST_ROOT/broken-app.log" 2>&1; then exit 1; fi
+    grep -q SHA256 "$TEST_ROOT/broken-app.log"
+    if grep -q '^load' "$TEST_ROOT/domestic-docker" || grep -Fq "$stem" "$TEST_ROOT/domestic-downloads"; then exit 1; fi
+
+    MOCK_ARCHIVE=full
+    : > "$TEST_ROOT/domestic-downloads"
+    MOCK_TAGGED_ID=sha256:retagged deploy >/dev/null
+    grep -Fq "$stem.sha256" "$TEST_ROOT/domestic-downloads"
+    if grep -Fq "$small" "$TEST_ROOT/domestic-downloads"; then exit 1; fi
+    cleanup
+    TIKTOK_FULL_UPDATE=1 deploy >/dev/null
+    cleanup
+    rm -f "$TEST_ROOT/bundle-loaded" "$TEST_ROOT/bundle-origin/$small.sha256"
+    TIKTOK_BUNDLE_DIR="$TEST_ROOT/bundle-origin" deploy >/dev/null
+    cleanup
+)
+
 # Failed health after changing source settings restores the original complete .env.
 TIKTOK_GITEE_REPOSITORY=hy91/hy
 TIKTOK_BUNDLE_BASE=https://downloads.example/releases
@@ -590,7 +634,7 @@ grep -q 'SHA256' "$TEST_ROOT/broken-bundle.log"
 cmp "$APP_DIR/.env" "$TEST_ROOT/before-broken-bundle-env"
 cmp "$APP_DIR/compose.yaml" "$TEST_ROOT/before-broken-bundle-compose"
 [ ! -s "$TEST_ROOT/domestic-compose" ]
-if grep -q '^load ' "$TEST_ROOT/domestic-docker"; then exit 1; fi
+if grep -q '^load' "$TEST_ROOT/domestic-docker"; then exit 1; fi
 
 # Reject empty, path-traversal, duplicate, out-of-order and non-contiguous manifests.
 TIKTOK_BUNDLE_DIR="$TEST_ROOT/bundle-origin"
@@ -610,7 +654,7 @@ for malformed in empty traversal duplicate gap reversed; do
     esac
     if load_image_bundle >/dev/null 2>&1; then printf 'Accepted invalid bundle: %s\n' "$malformed" >&2; exit 1; fi
 done
-if grep -q '^load ' "$TEST_ROOT/domestic-docker"; then exit 1; fi
+if grep -q '^load' "$TEST_ROOT/domestic-docker"; then exit 1; fi
 cleanup
 )
 

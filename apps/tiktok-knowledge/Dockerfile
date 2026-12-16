@@ -24,7 +24,7 @@ COPY --from=build --chown=knowledge:knowledge /app/deploy/migrations ./deploy/mi
 COPY --from=build --chown=knowledge:knowledge /app/deploy/admin-account.cjs /app/deploy/password.cjs ./deploy/
 COPY --from=build --chown=knowledge:knowledge /app/VERSION ./VERSION
 USER knowledge
-RUN node -e "require('sharp').versions" && pg_dump --version
+RUN node -e "require('pg')" && pg_dump --version && tar --version && gzip --version
 EXPOSE 3000
 ENTRYPOINT []
 CMD ["node", "server.js"]
