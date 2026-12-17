@@ -193,7 +193,7 @@ can_reuse_dependencies() {
     # A locally retagged image must not silently replace the running database.
     for service in db rest; do
         if [ "$service" = db ]; then image=postgres:17-alpine; else image=postgrest/postgrest:v16.5; fi
-        grep -Fxq "    image: $image" "$WORK_DIR/compose.yaml" || return 1
+        tr -d '\r' < "$WORK_DIR/compose.yaml" | grep -Fx "    image: $image" >/dev/null || return 1
         container=$(compose ps -q "$service") || return 1
         [ -n "$container" ] || return 1
         current=$(docker inspect --format '{{.Image}}' "$container") || return 1

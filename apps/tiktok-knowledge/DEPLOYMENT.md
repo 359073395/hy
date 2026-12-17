@@ -20,6 +20,12 @@ curl -fL --retry 3 --connect-timeout 15 https://gitee.com/hy91/hy/raw/main/cn/ha
 
 安装成功后，来源记录在本机 `.env` 中。菜单 **2 更新** 或 `bash /opt/tiktok-knowledge/install.sh --update` 会沿用该来源，保留现有人员、知识、考核、域名和凭据。下载失败时会显示失败文件及来源，尚未完成的安装包不会启动部署。
 
+国内版升级时优先使用应用小包。首次从旧安装器切换时，请从国内主菜单进入 **11 → 123 → 2**，以获取新版安装器。安装器核对架构、目标配置、运行中的数据库和接口服务及本机镜像 ID；符合条件时只取 `-app` 包，不重复下载 PostgreSQL 和 PostgREST。三个目标镜像均已存在时跳过下载。仅修改手册正文、题库或素材时直接在后台导入知识包即可。
+
+如果服务未运行、依赖不匹配或旧发行版没有小包清单，安装器改用 `-full` 包。已下载的清单格式异常、缺卷或校验失败时停止，不切换至其他包。所有分卷校验通过后直接传入 Docker，导入后立即移除下载的临时分卷，再执行更新前备份。仍需预留 Docker 导入、新旧镜像和数据库备份所需的磁盘空间。
+
+需要更新 PostgreSQL 17 的补丁版本或重新载入依赖时，在已使用新版国内安装器的服务器上运行 `TIKTOK_FULL_UPDATE=1 bash /opt/tiktok-knowledge/install.sh --update`。日常小包更新不会刷新同名数据库镜像。
+
 主脚本的下载和自身更新也使用 Gitee。HY 中其他第三方软件有各自的仓库、镜像和安装依赖，不能仅靠同步 HY 仓库解决它们的全部网络问题。
 
 独立运行安装器时可显式选择来源：
@@ -34,7 +40,7 @@ TIKTOK_SOURCE=gitee bash /opt/tiktok-knowledge/install.sh --update
 
 ### 维护国内发行版
 
-Git 仓库同步不包含镜像安装包。发布应用后，运行 GitHub Actions 的 **TikTok offline packages** 工作流，生成 amd64 和 arm64 两份完整包。将产物中的分卷及校验清单上传到 Gitee 的 `tiktok-knowledge-v版本号` 发行版，保持文件名不变。每卷为 90 MiB，发布前检查仓库附件剩余容量；下载源只有在所有分卷上传并验证后才可用于新安装。
+Git 仓库同步不包含镜像安装包。发布应用后，运行 GitHub Actions 的 **TikTok offline packages** 工作流，每个架构（amd64、arm64）分别生成 `-full` 和 `-app` 两套分卷。将两套分卷及校验清单上传到 Gitee 的 `tiktok-knowledge-v版本号` 发行版，保持文件名不变，每套先传分卷再传清单。每卷最大 90 MiB，发布前检查仓库附件剩余容量；下载源只有在所有分卷上传并验证后才可用于新安装。若本次升级必须更新数据库或接口镜像，只发布完整包。勾选 `preview` 可仅构建并验证当前分支，不上传产物。
 
 工作流只读取发布镜像，不包含服务器 `.env`、员工、令牌或知识库业务数据。以后更新需要同时同步源码并发布对应版本安装包。分卷工具为 `deploy/package-offline.sh`，需在对应架构的 Docker 环境中先载入三个镜像后使用。
 
