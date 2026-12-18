@@ -32,33 +32,45 @@ def api_request(method, url, token, payload=None):
 
 
 def upload_asset(repo, release_id, token, file_path):
-    boundary = "----TikTokKnowledgeSyncBoundary7MA4YWxkTrZu0gW"
     name = file_path.name
-    body = (
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="file"; filename="{name}"\r\n'
-        f"Content-Type: application/octet-stream\r\n\r\n"
-    ).encode("utf-8") + file_path.read_bytes() + f"\r\n--{boundary}--\r\n".encode("utf-8")
     url = f"https://gitee.com/api/v5/repos/{repo}/releases/{release_id}/attach_files"
+    escaped_path = str(file_path).replace("\\", "\\\\").replace('"', '\\"')
+    curl_config = "\n".join([
+        f'url = "{url}"',
+        f'form = "access_token={token}"',
+        f'form = "file=@{escaped_path};filename={name}"',
+        'user-agent = "curl/8.5.0"',
+    ]) + "\n"
     for attempt in range(1, 4):
-        req = urllib.request.Request(
-            f"{url}?access_token={token}",
-            data=body,
-            headers={
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "User-Agent": "tiktok-knowledge-sync",
-            },
-            method="POST",
+        proc = subprocess.run(
+            [
+                "curl",
+                "--silent",
+                "--show-error",
+                "--fail-with-body",
+                "--http1.1",
+                "--connect-timeout", "30",
+                "--speed-time", "30",
+                "--speed-limit", "5120",
+                "--max-time", "600",
+                "-X", "POST",
+                "-K", "-",
+            ],
+            input=curl_config,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
-        try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
-            detail = exc.read().decode("utf-8", errors="replace") if isinstance(exc, urllib.error.HTTPError) else str(exc)
-            if attempt == 3:
-                raise RuntimeError(f"Upload {name} failed after 3 attempts: {scrub(detail, token)}") from None
-            print(f"Retrying upload of {name} (attempt {attempt}/3 failed: {scrub(detail, token)})")
-            time.sleep(attempt * 3)
+        if proc.returncode == 0:
+            try:
+                return json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                return {"raw": proc.stdout[:200]}
+        detail = scrub(f"curl exit {proc.returncode}: {proc.stderr.strip()} {proc.stdout.strip()}", token)
+        if attempt == 3:
+            raise RuntimeError(f"Upload {name} failed after 3 attempts: {detail}") from None
+        print(f"Retrying upload of {name} (attempt {attempt}/3 failed: {detail})", flush=True)
+        time.sleep(attempt * 3)
 
 
 def push_git(remote, refspec, token):
@@ -124,7 +136,7 @@ def main():
                 token,
             )
         upload_asset(args.repo, release_id, token, file_path)
-        print(f"Uploaded {file_path.name} to Gitee release {tag}")
+        print(f"Uploaded {file_path.name} to Gitee release {tag}", flush=True)
 
 
 if __name__ == "__main__":
