@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { getPool } from '@/lib/server/db';
 import { getCurrentUser, isAdmin } from '@/lib/auth';
 import { deleteObject } from '@/lib/storage';
 
@@ -10,11 +10,13 @@ export async function DELETE(_req: Request, ctx: { params: Promise<{ id: string 
   if (!isAdmin(user)) return NextResponse.json({ error: '无权限，仅管理员可删除素材' }, { status: 403 });
 
   const { id } = await ctx.params;
-  const client = getSupabaseClient();
-  const { data: m } = await client.from('materials').select('id, uploader_id, file_key').eq('id', id).single();
+  const pool = getPool();
+  const { rows } = await pool.query<{ id: string; uploader_id: string | null; file_key: string }>(
+    'DELETE FROM materials WHERE id = $1 RETURNING id, uploader_id, file_key',
+    [id],
+  );
+  const m = rows[0];
   if (!m) return NextResponse.json({ error: '素材不存在' }, { status: 404 });
-  const { error: delErr } = await client.from('materials').delete().eq('id', id);
-  if (delErr) return NextResponse.json({ error: '删除失败，请重试' }, { status: 500 });
   await deleteObject(m.file_key);
   return NextResponse.json({ ok: true });
 }

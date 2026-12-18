@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Dedicated disposable CI runner only: exercise actual Gitee files and image attachments.
+# Dedicated disposable CI runner only: exercise actual Gitee files and ~8 MB app + v1 base bundles.
 set -Eeuo pipefail
 umask 077
 [ "$(id -u)" -eq 0 ] || { echo 'Run this disposable integration test as root'; exit 1; }
@@ -70,8 +70,6 @@ pathlib.Path(path).write_text(json.dumps({
 }, indent=2) + '\n')
 PY
     cp "$TIKTOK_GUARD_LOG" "$results/network-calls.log"
-    # sudo plus umask 077 also protects the newly created parent directory.
-    # Let the runner traverse it to upload only the explicitly selected redacted results.
     chmod a+rx "$app_source/test-results"
     chmod -R a+rX "$results"
     if [ -f "$APP_DIR/compose.yaml" ]; then
@@ -97,10 +95,9 @@ EOF
     chmod 755 "$work/bin/$tool"
 done
 export PATH="$work/bin:$PATH"
-version=$(tr -d '\r\n' < "$app_source/VERSION")
-for image in "ghcr.io/359073395/tiktok-knowledge:$version" postgres:17-alpine postgrest/postgrest:v16.5; do
+for image in 'ghcr.io/359073395/tiktok-knowledge-runtime:1' postgres:17-alpine; do
     if docker image inspect "$image" >/dev/null 2>&1; then
-        echo 'Fresh-image precondition failed: the runner must not have the three application images'
+        echo "Fresh-image precondition failed: the runner must not have $image"
         exit 1
     fi
 done
@@ -121,8 +118,8 @@ grep -qx 'TIKTOK_GITEE_REPOSITORY=hy91/hy' "$APP_DIR/.env"
 grep -qx 'SITE_URL=https://existing-domain.example' "$APP_DIR/.env"
 install_loads=$(grep -c $'^docker\tload$' "$TIKTOK_GUARD_LOG")
 [ "$install_loads" -eq 1 ]
-grep -q 'gitee.com/hy91/hy/releases/download/.*full.sha256' "$TIKTOK_GUARD_LOG"
-grep -q 'gitee.com/hy91/hy/releases/download/.*part-000' "$TIKTOK_GUARD_LOG"
+grep -q 'gitee.com/hy91/hy/releases/download/tiktok-knowledge-base-v1/' "$TIKTOK_GUARD_LOG"
+grep -q 'gitee.com/hy91/hy/releases/download/tiktok-knowledge-v.*/tiktok-knowledge-app-.*\.tar\.gz' "$TIKTOK_GUARD_LOG"
 run_step install-health curl --fail --silent http://127.0.0.1:8791/api/health
 run_step install-password node "$app_source/tests/check-installed-admin.mjs" "$work/admin-setup.json"
 cd "$app_source"
@@ -133,7 +130,7 @@ sha256sum "$APP_DIR/data/gitee-verification-probe.txt" > "$work/probe.sha256"
 cp "$TIKTOK_GUARD_LOG" "$results/install-network-calls.log"
 : > "$TIKTOK_GUARD_LOG"
 
-# No TIKTOK_* environment variables: the installed script must reuse persisted Gitee settings.
+# No TIKTOK_* environment variables: the installed script must reuse persisted Gitee settings and load 0 Docker images.
 run_step update bash "$APP_DIR/install.sh" --update --ref "$resolved_ref"
 cmp "$work/before.env" "$APP_DIR/.env"
 sha256sum --check "$work/probe.sha256" > "$work/probe.log"
@@ -148,4 +145,4 @@ run_step update-password node "$app_source/tests/check-installed-admin.mjs" "$wo
 run_step verify-preserved-data node --env-file="$APP_DIR/.env" tests/integration.mjs --after-restart
 cp test-results/api-results.json "$results/api-results.json"
 phase=complete
-printf 'PASS Gitee install and update preserved administrator access, domain, environment, members, knowledge, exams and data probe\n'
+printf 'PASS Gitee install and 0-image update preserved administrator access, domain, environment, members, knowledge, exams and data probe\n'

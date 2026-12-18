@@ -1,4 +1,3 @@
-import type { DatabaseClient } from '@/storage/database/supabase-client';
 import { getPool, withTransaction } from './db';
 import { validateMemberToken, type MemberTokenKind } from '@/lib/passphrase';
 
@@ -98,7 +97,7 @@ export async function clearCustomToken(userId: string, actorId: string): Promise
   }
 }
 
-export async function deleteUserWithCascade(_client: DatabaseClient, userId: string, tokenHash: string): Promise<{ ok: boolean; error?: string }> {
+export async function deleteUserWithCascade(userId: string, tokenHash: string): Promise<{ ok: boolean; error?: string }> {
   try {
     await withTransaction(async (client) => {
       await client.query('UPDATE audit_logs SET user_id = NULL WHERE user_id = $1', [userId]);

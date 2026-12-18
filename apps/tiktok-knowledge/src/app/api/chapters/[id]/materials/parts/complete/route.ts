@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { getPool } from '@/lib/server/db';
 import {
   uploadMaterialFromParts,
   readUploadPart,
@@ -18,7 +19,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   const { id } = await ctx.params;
   const acc = await assertUploadAccess(id);
   if ('error' in acc) return acc.error;
-  const { user, client } = acc;
+  const { user } = acc;
 
   let body: Record<string, unknown>;
   try {
@@ -85,29 +86,27 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   }
 
   // 写入素材关联记录
-  const { data, error: insertErr } = await client
-    .from('materials')
-    .insert({
-      chapter_id: id,
-      word,
-      sentence,
-      file_key: stored.key,
-      file_type: stored.type,
-      file_name: fileName,
-      file_size: stored.size,
-      uploader_id: user.id,
-      status: 'active',
-    })
-    .select('id, chapter_id, sentence, word, file_key, file_type, file_name, file_size, status, uploader_id')
-    .single();
+  let data: Record<string, unknown> | undefined;
+  let insertErrorMessage: string | undefined;
+  try {
+    const { rows } = await getPool().query(
+      `INSERT INTO materials (chapter_id, word, sentence, file_key, file_type, file_name, file_size, uploader_id, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active')
+       RETURNING id, chapter_id, sentence, word, file_key, file_type, file_name, file_size, status, uploader_id`,
+      [id, word, sentence, stored.key, stored.type, fileName, stored.size, user.id],
+    );
+    data = rows[0];
+  } catch (error) {
+    insertErrorMessage = error instanceof Error ? error.message : '未知错误';
+  }
 
   // 无论成败都清理暂存分片（用实际键清理）
   await Promise.allSettled(partKeys.map((k) => deleteObject(k)));
 
-  if (insertErr || !data) {
+  if (!data) {
     await deleteObject(stored.key).catch(() => undefined);
     return NextResponse.json(
-      { error: `素材关联记录保存失败，请重试：${insertErr?.message ?? '未知错误'}` },
+      { error: `素材关联记录保存失败，请重试：${insertErrorMessage ?? '未知错误'}` },
       { status: 500 },
     );
   }

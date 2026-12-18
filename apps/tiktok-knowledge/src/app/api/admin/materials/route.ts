@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { getPool } from '@/lib/server/db';
 import { getCurrentUser, isAdmin } from '@/lib/auth';
 import { prependSignedUrl } from '@/lib/storage';
 
@@ -11,37 +11,50 @@ export async function GET() {
   if (!user) return NextResponse.json({ error: '未登录' }, { status: 401 });
   if (!isAdmin(user)) return NextResponse.json({ error: '无权限' }, { status: 403 });
 
-  const client = getSupabaseClient();
-
-  const [{ data: materials }, { data: chapters }, { data: users }] = await Promise.all([
-    client
-      .from('materials')
-      .select('id, chapter_id, sentence, word, file_key, file_type, file_name, file_size, uploader_id, status, created_at')
-      .order('created_at', { ascending: false }),
-    client.from('chapters').select('id, module, section_no, title, is_public'),
-    client.from('users').select('id, name'),
-  ]);
-
-  const chapterMap = new Map((chapters ?? []).map((c) => [c.id, c]));
-  const userMap = new Map((users ?? []).map((u) => [u.id, u.name]));
+  const pool = getPool();
+  const { rows: materials } = await pool.query<{
+    id: string;
+    chapter_id: string;
+    sentence: string;
+    word: string;
+    file_key: string;
+    file_type: string;
+    file_name: string | null;
+    file_size: number | null;
+    status: string;
+    created_at: string;
+    chapter_module: string | null;
+    chapter_section_no: string | null;
+    chapter_title: string | null;
+    uploader_name: string | null;
+  }>(
+    `SELECT m.id, m.chapter_id, m.sentence, m.word, m.file_key, m.file_type,
+            m.file_name, m.file_size, m.status, m.created_at,
+            c.module AS chapter_module, c.section_no AS chapter_section_no, c.title AS chapter_title,
+            u.name AS uploader_name
+     FROM materials m
+     LEFT JOIN chapters c ON c.id = m.chapter_id
+     LEFT JOIN users u ON u.id = m.uploader_id
+     ORDER BY m.created_at DESC`,
+  );
 
   const list = await Promise.all(
-    (materials ?? []).map(async (m) => {
-      const ch = chapterMap.get(m.chapter_id);
+    materials.map(async (m) => {
+      const hasChapter = m.chapter_title !== null;
       const url = await prependSignedUrl(m.file_key);
       return {
         id: m.id,
         chapter_id: m.chapter_id,
-        chapter_deleted: !ch,
-        chapter_label: ch ? `${ch.section_no} ${ch.title}` : '（章节已删除）',
-        chapter_module: ch?.module ?? null,
+        chapter_deleted: !hasChapter,
+        chapter_label: hasChapter ? `${m.chapter_section_no} ${m.chapter_title}` : '（章节已删除）',
+        chapter_module: m.chapter_module ?? null,
         word: m.word,
         sentence: m.sentence,
         file_type: m.file_type,
         file_name: m.file_name ?? null,
         file_size: m.file_size ?? 0,
         url,
-        uploader_name: m.uploader_id ? (userMap.get(m.uploader_id) ?? '未知用户') : '未知用户',
+        uploader_name: m.uploader_name ?? '未知用户',
         status: m.status,
         created_at: m.created_at,
       };

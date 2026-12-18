@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'crypto';
 import { cookies } from 'next/headers';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { getPool } from '@/lib/server/db';
 export { canReadModule } from './module-access';
 
 export const SESSION_COOKIE = 'manual_session';
@@ -60,32 +60,36 @@ export async function getSessionUser(): Promise<AuthUser | null> {
     const raw = cookieStore.get(SESSION_COOKIE)?.value;
     if (!raw) return null;
 
-    const client = getSupabaseClient();
+    const pool = getPool();
     const hash = hashToken(raw);
 
-    const { data: sess, error: sessErr } = await client
-      .from('sessions')
-      .select('user_id, expires_at')
-      .eq('token_hash', hash)
-      .maybeSingle();
-    if (sessErr) throw new Error(sessErr.message);
-    if (!sess) return null;
+    const { rows } = await pool.query<AuthUser & { expires_at: Date | string }>(
+      `SELECT u.id, u.name, u.role, u.tier, u.status, u.legacy_chapters, s.expires_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = $1
+       LIMIT 1`,
+      [hash],
+    );
+    const row = rows[0];
+    if (!row) return null;
 
     // 会话过期
-    if (new Date(sess.expires_at).getTime() < Date.now()) {
-      await client.from('sessions').delete().eq('token_hash', hash);
+    if (new Date(row.expires_at).getTime() < Date.now()) {
+      await pool.query('DELETE FROM sessions WHERE token_hash = $1', [hash]);
       return null;
     }
 
-    const { data: user, error: userErr } = await client
-      .from('users')
-      .select('id, name, role, tier, status, legacy_chapters')
-      .eq('id', sess.user_id)
-      .maybeSingle();
-    if (userErr) throw new Error(userErr.message);
-    if (!user || user.status !== 'active') return null;
+    if (row.status !== 'active') return null;
 
-    return { id: user.id, name: user.name, role: user.role, tier: user.tier, legacy_chapters: user.legacy_chapters, status: user.status };
+    return {
+      id: row.id,
+      name: row.name,
+      role: row.role,
+      tier: row.tier,
+      legacy_chapters: row.legacy_chapters,
+      status: row.status,
+    };
   } catch {
     return null;
   }
@@ -100,14 +104,14 @@ export async function getCurrentUser(): Promise<AuthUser | null> {
 export async function createSessionForUser(userId: string): Promise<string> {
   const { raw, hash } = generateSessionToken();
   const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
-  const client = getSupabaseClient();
-
-  const { error } = await client.from('sessions').insert({
-    user_id: userId,
-    token_hash: hash,
-    expires_at: expiresAt,
-  });
-  if (error) throw new Error(`创建会话失败: ${error.message}`);
+  try {
+    await getPool().query(
+      'INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1, $2, $3)',
+      [userId, hash, expiresAt],
+    );
+  } catch (error) {
+    throw new Error(`创建会话失败: ${error instanceof Error ? error.message : '数据库写入错误'}`);
+  }
   return raw;
 }
 
@@ -133,6 +137,5 @@ export function sessionCookieOptions(): {
 /** 读取当前请求 cookie 中的会话令牌原文（不校验），并销毁对应会话记录 */
 export async function destroySession(raw: string | undefined): Promise<void> {
   if (!raw) return;
-  const client = getSupabaseClient();
-  await client.from('sessions').delete().eq('token_hash', hashToken(raw));
+  await getPool().query('DELETE FROM sessions WHERE token_hash = $1', [hashToken(raw)]);
 }

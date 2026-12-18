@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { getPool } from '@/lib/server/db';
 import { getCurrentUser, isAdmin } from '@/lib/auth';
 import { uploadMaterial, deleteObject } from '@/lib/storage';
 
@@ -10,16 +10,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   if (!isAdmin(user)) return NextResponse.json({ error: '无权限，仅管理员可上传素材' }, { status: 403 });
 
   const { id } = await ctx.params;
-  const client = getSupabaseClient();
-  const { data: chapter, error: chErr } = await client
-    .from('chapters')
-    .select('id, module, is_public')
-    .eq('id', id)
-    .single();
-  if (chErr || !chapter) return NextResponse.json({ error: '章节不存在' }, { status: 404 });
-  if (!isAdmin(user)) {
-    return NextResponse.json({ error: '无权访问该章节' }, { status: 403 });
-  }
+  const pool = getPool();
+  const { rows: chRows } = await pool.query<{ id: string; module: string; is_public: boolean }>(
+    'SELECT id, module, is_public FROM chapters WHERE id = $1 LIMIT 1',
+    [id],
+  );
+  if (!chRows[0]) return NextResponse.json({ error: '章节不存在' }, { status: 404 });
 
   const form = await req.formData();
   const sentence = String(form.get('sentence') ?? '').trim();
@@ -40,31 +36,26 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   }
 
   // 第二步：写素材-锚点关联记录。失败必须清理孤儿文件并返回错误，保证「上传成功 = 文件 + 锚点都成功」。
-  const { data, error: insertErr } = await client
-    .from('materials')
-    .insert({
-      chapter_id: id,
-      sentence,
-      word,
-      file_key: stored.key,
-      file_type: stored.type,
-      file_name: file.name,
-      file_size: stored.size,
-      uploader_id: user.id,
-      status: 'active',
-    })
-    .select('id, chapter_id, sentence, word, file_key, file_type, file_name, file_size, status, uploader_id')
-    .single();
-
-  if (insertErr || !data) {
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO materials (chapter_id, sentence, word, file_key, file_type, file_name, file_size, uploader_id, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active')
+       RETURNING id, chapter_id, sentence, word, file_key, file_type, file_name, file_size, status, uploader_id`,
+      [id, sentence, word, stored.key, stored.type, file.name, stored.size, user.id],
+    );
+    const data = rows[0];
+    if (!data) {
+      await deleteObject(stored.key);
+      return NextResponse.json({ error: '素材关联记录保存失败，请重试' }, { status: 500 });
+    }
+    // 三要素齐备：文件已存储 + 锚点关联已落库（🎬 标记由前端基于章节素材渲染）
+    return NextResponse.json({ material: { ...data, url: stored.url } }, { status: 201 });
+  } catch (error) {
     // 关联记录写入失败：回滚已上传的孤儿文件，避免悬挂在桶里
     await deleteObject(stored.key);
     return NextResponse.json(
-      { error: `素材关联记录保存失败，请重试：${insertErr?.message ?? '未知错误'}` },
+      { error: `素材关联记录保存失败，请重试：${error instanceof Error ? error.message : '未知错误'}` },
       { status: 500 },
     );
   }
-
-  // 三要素齐备：文件已存储 + 锚点关联已落库（🎬 标记由前端基于章节素材渲染）
-  return NextResponse.json({ material: { ...data, url: stored.url } }, { status: 201 });
 }

@@ -7,6 +7,8 @@ RUN pnpm install --frozen-lockfile
 COPY . .
 RUN pnpm exec next build
 
+FROM node:24-alpine3.23 AS nodebin
+
 FROM alpine:3.23 AS runtime
 WORKDIR /app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0 DATA_DIR=/app/data
@@ -14,7 +16,7 @@ ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0 DAT
 RUN apk add --no-cache ca-certificates libstdc++ libatomic postgresql17-client tar gzip \
     && pg_dump --version | grep -E 'PostgreSQL\) 17\.' \
     && ! command -v postgres
-COPY --from=build /usr/local/bin/node /usr/local/bin/node
+COPY --from=nodebin /usr/local/bin/node /usr/local/bin/node
 RUN node --version && addgroup -g 1001 knowledge && adduser -D -H -u 1001 -G knowledge knowledge \
     && mkdir -p /app/data && chown knowledge:knowledge /app /app/data
 COPY --from=build --chown=knowledge:knowledge /app/.next/standalone ./

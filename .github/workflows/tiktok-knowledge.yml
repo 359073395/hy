@@ -2,7 +2,7 @@ name: TikTok knowledge
 
 on:
   push:
-    branches: [main, feat/tiktok-knowledge]
+    branches: [main, feat/tiktok-knowledge, feat/v0.5.0-lightweight-hotupdate]
     paths:
       - 'apps/tiktok-knowledge/**'
       - '.github/workflows/tiktok-knowledge.yml'
@@ -35,23 +35,30 @@ jobs:
           corepack enable
           corepack prepare pnpm@11.25.0 --activate
           pnpm install --frozen-lockfile
-      - name: Check types and regression tests
+      - name: Check types, tests, lint and build pure-JS bundle
         run: |
           pnpm typecheck
           pnpm test
           pnpm lint
-          for script in ../../harvey.sh ../../cn/harvey.sh install.sh; do bash -n "$script"; done
+          for script in ../../harvey.sh ../../cn/harvey.sh install.sh deploy/package-app.sh deploy/package-base.sh; do bash -n "$script"; done
           bash ../../tests/tests_tiktok_knowledge_installer.sh
+          pnpm build
+          bash deploy/package-app.sh --output "$RUNNER_TEMP/app-bundle"
+          version=$(tr -d '\r\n' < VERSION)
+          mkdir -p current
+          tar -xzf "$RUNNER_TEMP/app-bundle/tiktok-knowledge-app-$version.tar.gz" -C current
+          sudo chown -R 1001:1001 current
       - uses: docker/setup-buildx-action@v3
-      - name: Build production container
+      - name: Build lightweight runtime base container
         uses: docker/build-push-action@v6
         with:
           context: apps/tiktok-knowledge
+          file: apps/tiktok-knowledge/Dockerfile.runtime
           load: true
-          tags: tiktok-knowledge:test
-          cache-from: type=gha,scope=tiktok-amd64
-          cache-to: type=gha,scope=tiktok-amd64,mode=max
-      - name: Start a fresh database and application
+          tags: tiktok-knowledge-runtime:test
+          cache-from: type=gha,scope=tiktok-runtime-amd64
+          cache-to: type=gha,scope=tiktok-runtime-amd64,mode=max
+      - name: Start a fresh database and application (2 containers)
         run: |
           admin_token=$(openssl rand -hex 24)
           database_password=$(openssl rand -hex 24)
@@ -59,7 +66,7 @@ jobs:
           echo "::add-mask::$admin_token"
           echo "::add-mask::$database_password"
           echo "::add-mask::$admin_password"
-          printf 'ADMIN_TOKEN=%s\nPOSTGRES_PASSWORD=%s\nSITE_URL=http://127.0.0.1:8791\nAPP_PORT=8791\nTIKTOK_IMAGE=tiktok-knowledge:test\nTEST_ADMIN_USERNAME=ci-admin\nTEST_ADMIN_PASSWORD=%s\n' "$admin_token" "$database_password" "$admin_password" > .env
+          printf 'ADMIN_TOKEN=%s\nPOSTGRES_PASSWORD=%s\nSITE_URL=http://127.0.0.1:8791\nAPP_PORT=8791\nTIKTOK_IMAGE=tiktok-knowledge-runtime:test\nTEST_ADMIN_USERNAME=ci-admin\nTEST_ADMIN_PASSWORD=%s\n' "$admin_token" "$database_password" "$admin_password" > .env
           printf 'KNOWLEDGE_READ_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env
           mkdir -p data
           sudo chown 1001:1001 data
@@ -92,22 +99,24 @@ jobs:
           sudo env APP_DIR="$PWD" bash install.sh --restore "$PWD/test-results/full-backup.tar.gz"
           node --env-file=.env tests/integration.mjs --after-restart
           node --env-file=.env tests/token-sync.mjs --after-restart
-      - name: Verify a populated 0.1.0 installation upgrades with its existing domain and data
+      - name: Verify a populated 0.1.0 installation upgrades to 0.5.0 with existing domain and data
         run: |
           docker compose down
           legacy="$RUNNER_TEMP/tiktok-legacy"
           mkdir -p "$legacy/data"
           sudo chown 1001:1001 "$legacy/data"
-          cp compose.yaml "$legacy/compose.yaml"
-          sed 's|TIKTOK_IMAGE=tiktok-knowledge:test|TIKTOK_IMAGE=ghcr.io/359073395/tiktok-knowledge:0.1.0|; s|SITE_URL=http://127.0.0.1:8791|SITE_URL=https://existing-domain.example|' .env > "$legacy/.env"
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/359073395/hy/4c85cd67c85d3fe8709e362c9619b5bd522d9d69/apps/tiktok-knowledge/compose.yaml' -o "$legacy/compose.yaml"
+          sed 's|TIKTOK_IMAGE=tiktok-knowledge-runtime:test|TIKTOK_IMAGE=ghcr.io/359073395/tiktok-knowledge:0.1.0|; s|SITE_URL=http://127.0.0.1:8791|SITE_URL=https://existing-domain.example|' .env > "$legacy/.env"
           cp "$legacy/.env" "$legacy/before.env"
           curl -fSL --retry 3 'https://github.com/359073395/hy/releases/download/tiktok-knowledge-v0.1.0/tiktok-knowledge-0.1.0-linux-amd64.tar.gz' -o "$RUNNER_TEMP/legacy-image.tar.gz"
           docker load --input "$RUNNER_TEMP/legacy-image.tar.gz"
           docker compose --project-directory "$legacy" --env-file "$legacy/.env" -f "$legacy/compose.yaml" up -d --wait --wait-timeout 240
           node --env-file="$legacy/.env" tests/integration.mjs --legacy-api
           node --env-file="$legacy/.env" tests/legacy-upgrade.mjs --before
-          sed -i 's|TIKTOK_IMAGE=ghcr.io/359073395/tiktok-knowledge:0.1.0|TIKTOK_IMAGE=tiktok-knowledge:test|' "$legacy/.env"
-          docker compose --project-directory "$legacy" --env-file "$legacy/.env" -f "$legacy/compose.yaml" up -d --wait --wait-timeout 240
+          cp compose.yaml "$legacy/compose.yaml"
+          cp -a current "$legacy/current"
+          sed -i 's|TIKTOK_IMAGE=ghcr.io/359073395/tiktok-knowledge:0.1.0|TIKTOK_IMAGE=tiktok-knowledge-runtime:test|' "$legacy/.env"
+          docker compose --project-directory "$legacy" --env-file "$legacy/.env" -f "$legacy/compose.yaml" up -d --remove-orphans --wait --wait-timeout 240
           node --env-file="$legacy/.env" tests/legacy-upgrade.mjs --after
           node --env-file="$legacy/.env" tests/admin-credentials.mjs
           diff <(grep -v '^TIKTOK_IMAGE=' "$legacy/before.env") <(grep -v '^TIKTOK_IMAGE=' "$legacy/.env")
@@ -132,25 +141,31 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       needed: ${{ steps.check.outputs.needed }}
+      base_needed: ${{ steps.check.outputs.base_needed }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check immutable version
+      - name: Check immutable version and base runtime
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          version=$(cat apps/tiktok-knowledge/VERSION)
+          version=$(tr -d '\r\n' < apps/tiktok-knowledge/VERSION)
           if gh release view "tiktok-knowledge-v$version" >/dev/null 2>&1; then
             echo 'needed=false' >> "$GITHUB_OUTPUT"
           else
             echo 'needed=true' >> "$GITHUB_OUTPUT"
           fi
+          if gh release view 'tiktok-knowledge-base-v1' >/dev/null 2>&1; then
+            echo 'base_needed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'base_needed=true' >> "$GITHUB_OUTPUT"
+          fi
 
-  publish-images:
+  publish-base:
     needs: release-check
-    if: needs.release-check.outputs.needed == 'true'
+    if: needs.release-check.outputs.base_needed == 'true'
     permissions:
-      contents: read
+      contents: write
       packages: write
     strategy:
       fail-fast: false
@@ -161,12 +176,9 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Read release version
-        id: version
-        run: echo "value=$(cat apps/tiktok-knowledge/VERSION)" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -176,33 +188,29 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: apps/tiktok-knowledge
+          file: apps/tiktok-knowledge/Dockerfile.runtime
           load: true
-          tags: ghcr.io/359073395/tiktok-knowledge:${{ steps.version.outputs.value }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/359073395/hy
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.version.outputs.value }}
-          cache-from: type=gha,scope=tiktok-${{ matrix.arch }}
-          cache-to: type=gha,scope=tiktok-${{ matrix.arch }},mode=max
-      - name: Publish architecture image and portable archive
+          tags: ghcr.io/359073395/tiktok-knowledge-runtime:1
+          cache-from: type=gha,scope=tiktok-runtime-${{ matrix.arch }}
+          cache-to: type=gha,scope=tiktok-runtime-${{ matrix.arch }},mode=max
+      - name: Push runtime image and package split offline base
         env:
-          VERSION: ${{ steps.version.outputs.value }}
           ARCH: ${{ matrix.arch }}
         run: |
-          image="ghcr.io/359073395/tiktok-knowledge:$VERSION"
+          image="ghcr.io/359073395/tiktok-knowledge-runtime:1"
           docker tag "$image" "$image-$ARCH"
           docker push "$image-$ARCH"
-          mkdir -p release
-          docker save "$image" | gzip -1 > "release/tiktok-knowledge-$VERSION-linux-$ARCH.tar.gz"
+          docker pull --platform "linux/$ARCH" postgres:17-alpine
+          bash apps/tiktok-knowledge/deploy/package-base.sh --runtime-tag 1 --arch "$ARCH" --output "$RUNNER_TEMP/base"
       - uses: actions/upload-artifact@v4
         with:
-          name: tiktok-image-${{ matrix.arch }}
-          path: release/*.tar.gz
+          name: tiktok-base-${{ matrix.arch }}
+          path: ${{ runner.temp }}/base/*
           compression-level: 0
           retention-days: 3
 
-  release:
-    needs: publish-images
+  publish-base-release:
+    needs: publish-base
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -217,19 +225,52 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/download-artifact@v4
         with:
-          pattern: tiktok-image-*
+          pattern: tiktok-base-*
           merge-multiple: true
-          path: release
-      - name: Publish multi-platform tags and GitHub Release
+          path: base-release
+      - name: Publish multi-arch runtime tag and base release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          version=$(cat apps/tiktok-knowledge/VERSION)
-          image=ghcr.io/359073395/tiktok-knowledge
-          docker buildx imagetools create --tag "$image:$version" --tag "$image:latest" "$image:$version-amd64" "$image:$version-arm64"
-          (cd release && sha256sum *.tar.gz > SHA256SUMS)
+          image=ghcr.io/359073395/tiktok-knowledge-runtime
+          docker buildx imagetools create --tag "$image:1" "$image:1-amd64" "$image:1-arm64"
+          gh release create 'tiktok-knowledge-base-v1' base-release/* --target "$GITHUB_SHA" --title 'TikTok 知识系统基础运行底座 v1' --notes '固定 Node 24 + PostgreSQL 17 运行底座，供 0.5.0 及后续版本长期复用。'
+
+  release:
+    needs: [release-check, publish-base-release]
+    if: ${{ !cancelled() && needs.release-check.outputs.needed == 'true' && (needs.release-check.outputs.base_needed == 'false' || needs.publish-base-release.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+    defaults:
+      run:
+        working-directory: apps/tiktok-knowledge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build pure-JS app hot-update bundle (~8 MB)
+        run: |
+          corepack enable
+          corepack prepare pnpm@11.25.0 --activate
+          pnpm install --frozen-lockfile
+          pnpm build
+          bash deploy/package-app.sh --output "$RUNNER_TEMP/release"
+      - name: Publish GitHub Release (~8 MB single file)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(tr -d '\r\n' < VERSION)
           tag="tiktok-knowledge-v$version"
-          gh release create "$tag" release/* --target "$GITHUB_SHA" --title "TikTok 知识系统 $version" --notes-file apps/tiktok-knowledge/RELEASE.md
+          gh release create "$tag" "$RUNNER_TEMP/release/"* --target "$GITHUB_SHA" --title "TikTok 知识系统 $version" --notes-file RELEASE.md
+      - name: Sync repository and ~8 MB bundle to Gitee (if GITEE_TOKEN configured)
+        if: ${{ secrets.GITEE_TOKEN != '' }}
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          python3 deploy/sync-gitee.py --bundle-dir "$RUNNER_TEMP/release"
 
   verify-published-installer:
     needs: release
@@ -237,7 +278,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Install and update the public release without registry credentials
+      - name: Install and update via pure-JS hot-update installer
         run: |
           node -e 'require("fs").writeFileSync("/tmp/admin-setup.json", JSON.stringify({action:"create",username:"published-admin",password:require("crypto").randomBytes(24).toString("hex")}), {mode:0o600})'
           sudo env ADMIN_SETUP_FILE=/tmp/admin-setup.json bash apps/tiktok-knowledge/install.sh --install --ref "$GITHUB_SHA" > /tmp/knowledge-install.log 2>&1 || { cat /tmp/knowledge-install.log; exit 1; }

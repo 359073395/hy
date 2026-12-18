@@ -1,6 +1,5 @@
-import { withTransaction } from '@/lib/server/db';
+import { getPool, withTransaction } from '@/lib/server/db';
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
 import { getCurrentUser, hashToken, isAdmin, isSuperAdmin } from '@/lib/auth';
 import { deleteUserWithCascade, clearCustomToken, setMemberToken } from '@/lib/server/bootstrap-utils';
 import { validateMemberToken } from '@/lib/passphrase';
@@ -35,7 +34,8 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
   // Role and tier checks run under the same row lock as the write.
   // 管理员一键清空该成员的自定义密令（重置后仅原始密令可用）
   if (body.clearCustom === true) {
-    const { data: target } = await getSupabaseClient().from('users').select('role').eq('id', id).single();
+    const { rows } = await getPool().query<{ role: string }>('SELECT role FROM users WHERE id = $1 LIMIT 1', [id]);
+    const target = rows[0];
     if (!target || (target.role !== 'employee' && !isSuperAdmin(op))) return NextResponse.json({ error: '无权限' }, { status: 403 });
     const res = await clearCustomToken(id, op.id);
     if (!res.ok) return NextResponse.json({ error: `重置失败：${res.error ?? '未知错误'}` }, { status: 500 });
@@ -79,8 +79,11 @@ export async function DELETE(_req: Request, ctx: { params: Promise<{ id: string 
   if (!op || !isAdmin(op)) return NextResponse.json({ error: '无权限' }, { status: 403 });
 
   const { id } = await ctx.params;
-  const client = getSupabaseClient();
-  const { data: target } = await client.from('users').select('id, role, token_hash').eq('id', id).single();
+  const { rows } = await getPool().query<{ id: string; role: string; token_hash: string | null }>(
+    'SELECT id, role, token_hash FROM users WHERE id = $1 LIMIT 1',
+    [id],
+  );
+  const target = rows[0];
   if (!target) return NextResponse.json({ error: '成员不存在' }, { status: 404 });
 
   // 删除 admin/super_admin 仅超管
@@ -90,7 +93,7 @@ export async function DELETE(_req: Request, ctx: { params: Promise<{ id: string 
   if (id === op.id) return NextResponse.json({ error: '不能删除当前账户' }, { status: 400 });
 
   // 级联清理全部外键引用 + 删账号 + 记录墓碑（防引导重新补齐）
-  const result = await deleteUserWithCascade(client, id, target.token_hash ?? '');
+  const result = await deleteUserWithCascade(id, target.token_hash ?? '');
   if (!result.ok) {
     return NextResponse.json({ error: `删除失败：${result.error ?? '未知错误'}` }, { status: 500 });
   }

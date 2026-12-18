@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { getPool } from '@/lib/server/db';
 import { getCurrentUser, isAdmin } from '@/lib/auth';
 
 /**
@@ -19,24 +19,31 @@ export async function PUT(req: Request, ctx: { params: Promise<{ id: string }> }
   const targetChapterId = body.chapterId ? String(body.chapterId).trim() : null;
   if (!sentence || !word) return NextResponse.json({ error: '缺少句子或选词' }, { status: 400 });
 
-  const client = getSupabaseClient();
-  const { data: mat } = await client.from('materials').select('id, chapter_id, status').eq('id', id).single();
+  const pool = getPool();
+  const { rows: matRows } = await pool.query<{ id: string; chapter_id: string; status: string }>(
+    'SELECT id, chapter_id, status FROM materials WHERE id = $1 LIMIT 1',
+    [id],
+  );
+  const mat = matRows[0];
   if (!mat) return NextResponse.json({ error: '素材不存在' }, { status: 404 });
 
   const finalChapterId = targetChapterId || mat.chapter_id;
   // 目标章节校验：必须存在（原章节已删除时必须换章节）
-  const { data: chapter } = await client.from('chapters').select('id').eq('id', finalChapterId).single();
+  const { rows: chRows } = await pool.query<{ id: string; html: string | null }>(
+    `SELECT c.id, b.html
+     FROM chapters c
+     LEFT JOIN content_blocks b ON b.chapter_id = c.id
+     WHERE c.id = $1
+     LIMIT 1`,
+    [finalChapterId],
+  );
+  const chapter = chRows[0];
   if (!chapter) {
     return NextResponse.json({ error: '目标章节不存在，请选择「挂到其他章节」' }, { status: 400 });
   }
 
   // 新词必须确实出现在所给句子中，句子必须能在目标章节正文里找到（防止挂到不存在的位置）
-  const { data: block } = await client
-    .from('content_blocks')
-    .select('html')
-    .eq('chapter_id', finalChapterId)
-    .single();
-  const htmlText = (block?.html ?? '').replace(/<[^>]+>/g, '');
+  const htmlText = (chapter.html ?? '').replace(/<[^>]+>/g, '');
   if (!normalizeIncludes(htmlText, sentence)) {
     return NextResponse.json({ error: '所选句子未在目标章节正文中找到，请在正文里重新选词' }, { status: 400 });
   }
@@ -44,14 +51,15 @@ export async function PUT(req: Request, ctx: { params: Promise<{ id: string }> }
     return NextResponse.json({ error: '选词必须包含在句子中' }, { status: 400 });
   }
 
-  const { data } = await client
-    .from('materials')
-    .update({ sentence, word, chapter_id: finalChapterId, status: 'active' })
-    .eq('id', id)
-    .select('id, chapter_id, sentence, word, file_type, status')
-    .single();
-  if (!data) return NextResponse.json({ error: '素材不存在或已处理' }, { status: 404 });
-  return NextResponse.json({ material: data });
+  const { rows: updated } = await pool.query(
+    `UPDATE materials
+     SET sentence = $2, word = $3, chapter_id = $4, status = 'active'
+     WHERE id = $1
+     RETURNING id, chapter_id, sentence, word, file_type, status`,
+    [id, sentence, word, finalChapterId],
+  );
+  if (!updated[0]) return NextResponse.json({ error: '素材不存在或已处理' }, { status: 404 });
+  return NextResponse.json({ material: updated[0] });
 }
 
 function normalizeIncludes(haystack: string, needle: string): boolean {

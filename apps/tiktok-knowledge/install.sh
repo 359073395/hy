@@ -6,6 +6,9 @@ umask 077
 APP_DIR="${APP_DIR:-/opt/tiktok-knowledge}"
 HY_REF="${HY_REF:-main}"
 REPOSITORY="359073395/hy"
+BASE_RELEASE_TAG="tiktok-knowledge-base-v1"
+RUNTIME_IMAGE_DEFAULT="ghcr.io/359073395/tiktok-knowledge-runtime:1"
+DB_IMAGE="postgres:17-alpine"
 WORK_DIR=""
 RESTORE_BACKUP=""
 RESTORE_RESUME=0
@@ -49,7 +52,7 @@ cleanup() {
         RESTORE_BACKUP=""
         rollback_restore "$backup" || printf '自动恢复失败，请使用 %s 中的数据库和素材恢复。\n' "$backup" >&2
     elif [ "$RESTORE_RESUME" -eq 1 ]; then
-        compose up -d --no-build --pull never rest app || true
+        compose up -d --no-build --pull never app || true
     fi
     if [[ -n "$WORK_DIR" && "$WORK_DIR" == "$APP_DIR"/.deploy.* && -d "$WORK_DIR" ]]; then
         rm -rf -- "$WORK_DIR"
@@ -57,17 +60,23 @@ cleanup() {
 }
 
 validate_install_paths() {
-    local path
+    local path target
     # Only manage application-owned paths inside the resolved installation directory.
-    for path in .env compose.yaml install.sh VERSION SOURCE_REF data postgres backups .install.lock; do
+    for path in .env compose.yaml install.sh VERSION SOURCE_REF data postgres backups releases .install.lock; do
         [ ! -L "$APP_DIR/$path" ] || die "安装路径包含符号链接，请先核对实际位置：$APP_DIR/$path"
     done
+    if [ -L "$APP_DIR/current" ]; then
+        target=$(readlink "$APP_DIR/current" || true)
+        [[ "$target" == releases/[a-zA-Z0-9._-]+ ]] || die "current 符号链接目标无效：$target"
+    elif [ -e "$APP_DIR/current" ]; then
+        die "安装路径 $APP_DIR/current 必须是符号链接"
+    fi
 }
 
 require_runtime() {
     [ "$(id -u)" -eq 0 ] || die "请使用 root 运行安装器。"
-    for tool in docker curl openssl flock sha256sum python3; do
-        command -v "$tool" >/dev/null || die "缺少 $tool，请先安装 Docker Compose、curl、openssl、util-linux 和 python3。"
+    for tool in docker curl openssl flock sha256sum python3 tar; do
+        command -v "$tool" >/dev/null || die "缺少 $tool，请先安装 Docker Compose、curl、openssl、util-linux、tar 和 python3。"
     done
     docker compose version >/dev/null || die "需要 Docker Compose v2。"
     docker info >/dev/null 2>&1 || die "Docker 服务未运行。"
@@ -163,85 +172,61 @@ download_release() {
     done
     RELEASE_VERSION=$(tr -d '\r\n' < "$WORK_DIR/VERSION")
     [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]] || die "应用版本格式无效。"
-    RELEASE_IMAGE="${TIKTOK_IMAGE:-ghcr.io/359073395/tiktok-knowledge:$RELEASE_VERSION}"
+    RELEASE_IMAGE="${TIKTOK_IMAGE:-$RUNTIME_IMAGE_DEFAULT}"
     [[ "$RELEASE_IMAGE" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/@:-]+$ ]] || die "镜像地址格式无效。"
     [ "$(head -n 1 "$WORK_DIR/install.sh")" = '#!/usr/bin/env bash' ] && bash -n "$WORK_DIR/install.sh" ||
         die "下载内容不是有效安装脚本，现有服务保持运行。"
 }
 
-images_for_host() {
-    local image expected_platform image_platform
+host_architecture() {
     case "$(uname -m)" in
-        x86_64|amd64) expected_platform=linux/amd64 ;;
-        aarch64|arm64) expected_platform=linux/arm64 ;;
+        x86_64|amd64) printf 'amd64\n' ;;
+        aarch64|arm64) printf 'arm64\n' ;;
         *) return 1 ;;
     esac
+}
+
+images_for_host() {
+    local image arch expected_platform image_platform
+    arch=$(host_architecture) || return 1
+    expected_platform="linux/$arch"
     for image in "$@"; do
         image_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image" 2>/dev/null) || return 1
         [ "$image_platform" = "$expected_platform" ] || return 1
     done
 }
 
-bundle_images_available() {
-    images_for_host "$RELEASE_IMAGE" postgres:17-alpine postgrest/postgrest:v16.5
+base_images_available() {
+    images_for_host "$RELEASE_IMAGE" "$DB_IMAGE"
 }
 
-can_reuse_dependencies() {
-    local service image container current tagged
-    [ "${ACTION:-}" = --update ] && [ "${TIKTOK_FULL_UPDATE:-0}" = 0 ] || return 1
-    images_for_host postgres:17-alpine postgrest/postgrest:v16.5 || return 1
-    # A locally retagged image must not silently replace the running database.
-    for service in db rest; do
-        if [ "$service" = db ]; then image=postgres:17-alpine; else image=postgrest/postgrest:v16.5; fi
-        tr -d '\r' < "$WORK_DIR/compose.yaml" | grep -Fx "    image: $image" >/dev/null || return 1
-        container=$(compose ps -q "$service") || return 1
-        [ -n "$container" ] || return 1
-        current=$(docker inspect --format '{{.Image}}' "$container") || return 1
-        tagged=$(docker image inspect --format '{{.Id}}' "$image") || return 1
-        [ -n "$current" ] && [ "$current" = "$tagged" ] || return 1
-    done
-}
-
-fetch_bundle_file() {
-    local file="$1" target="$2" limit="${3:-90}"
-    if [ -n "${TIKTOK_BUNDLE_DIR:-}" ]; then
-        [ -f "$TIKTOK_BUNDLE_DIR/$file" ] && [ ! -L "$TIKTOK_BUNDLE_DIR/$file" ] || { printf '本地镜像包缺少文件：%s。\n' "$file" >&2; return 1; }
-        cp "$TIKTOK_BUNDLE_DIR/$file" "$target"
+release_base_url() {
+    local tag="$1"
+    if [ "$DOWNLOAD_SOURCE" = gitee ]; then
+        printf '%s/%s\n' "$BUNDLE_BASE" "$tag"
     else
-        download_file "$BUNDLE_BASE/tiktok-knowledge-v$RELEASE_VERSION/$file" "$target" "$limit"
+        printf 'https://github.com/%s/releases/download/%s\n' "$REPOSITORY" "$tag"
     fi
 }
 
-load_image_bundle() {
-    local architecture prefix stem manifest expected file actual
+fetch_release_asset() {
+    local tag="$1" file="$2" target="$3" limit="${4:-120}"
+    if [ -n "${TIKTOK_BUNDLE_DIR:-}" ] && [ -f "$TIKTOK_BUNDLE_DIR/$file" ]; then
+        [ ! -L "$TIKTOK_BUNDLE_DIR/$file" ] || { printf '本地资源不能是符号链接：%s。\n' "$file" >&2; return 1; }
+        cp "$TIKTOK_BUNDLE_DIR/$file" "$target"
+        return $?
+    fi
+    if [ -n "${TIKTOK_BUNDLE_DIR:-}" ] && [ "$tag" = "tiktok-knowledge-v$RELEASE_VERSION" ]; then
+        printf '本地镜像包缺少文件：%s。\n' "$file" >&2
+        return 1
+    fi
+    download_file "$(release_base_url "$tag")/$file" "$target" "$limit"
+}
+
+load_split_image_archive() {
+    local tag="$1" stem="$2" manifest="$WORK_DIR/$stem.sha256" expected file actual
     local -a parts=()
-    [ "$RELEASE_IMAGE" = "ghcr.io/359073395/tiktok-knowledge:$RELEASE_VERSION" ] || {
-        printf '完整镜像包仅支持该版本的官方应用镜像，请取消自定义 TIKTOK_IMAGE。\n' >&2; return 1;
-    }
-    if [ "${TIKTOK_FULL_UPDATE:-0}" = 0 ] && bundle_images_available; then
-        printf '该版本应用、PostgreSQL 和 PostgREST 镜像已在本机，跳过镜像包下载。\n'
-        return 0
-    fi
-    case "$(uname -m)" in
-        x86_64|amd64) architecture=amd64 ;;
-        aarch64|arm64) architecture=arm64 ;;
-        *) printf '完整镜像包仅支持 amd64 和 arm64。\n' >&2; return 1 ;;
-    esac
-    prefix="tiktok-knowledge-$RELEASE_VERSION-linux-$architecture"
-    stem="$prefix-full"
-    if can_reuse_dependencies; then
-        if fetch_bundle_file "$prefix-app.sha256" "$WORK_DIR/$prefix-app.sha256" 120; then
-            stem="$prefix-app"
-            printf '复用当前 PostgreSQL 和 PostgREST，仅下载应用升级包。\n'
-        else
-            printf '未取得应用升级清单，改用完整镜像包。\n' >&2
-        fi
-    fi
-    manifest="$WORK_DIR/$stem.sha256"
-    if [ "$stem" = "$prefix-full" ]; then
-        fetch_bundle_file "$stem.sha256" "$manifest" 120 || return 1
-    fi
-    # Accept only this version/architecture's consecutively numbered parts, never paths.
+    fetch_release_asset "$tag" "$stem.sha256" "$manifest" 120 || return 1
     python3 - "$manifest" "$stem" "$WORK_DIR/bundle-parts" <<'PY' || return 1
 import pathlib, re, sys
 try:
@@ -264,47 +249,95 @@ except (OSError, UnicodeError, ValueError) as error:
     sys.exit(1)
 PY
     while IFS=$'\t' read -r expected file; do
-        fetch_bundle_file "$file" "$WORK_DIR/$file" 1800 || return 1
+        fetch_release_asset "$tag" "$file" "$WORK_DIR/$file" 1800 || return 1
         actual=$(sha256sum "$WORK_DIR/$file" | cut -d ' ' -f 1) || return 1
         [ "$actual" = "$expected" ] || { printf '镜像分块 SHA256 校验失败：%s。\n' "$file" >&2; return 1; }
         parts+=("$WORK_DIR/$file")
     done < "$WORK_DIR/bundle-parts"
-    printf '镜像包校验通过，正在导入 Docker...\n'
+    printf '基础运行镜像校验通过，正在导入 Docker...\n'
     cat -- "${parts[@]}" | docker load || return 1
     rm -f -- "${parts[@]}" || return 1
-    bundle_images_available || { printf '镜像导入后缺少所需版本或架构的镜像。\n' >&2; return 1; }
 }
 
-prepare_dependency_images() {
-    if [ "$USE_IMAGE_BUNDLE" -eq 1 ]; then bundle_images_available
-    else compose pull db rest
+ensure_runtime_base() {
+    local arch stem
+    if base_images_available; then
+        printf '运行底座和 PostgreSQL 17 镜像已在本机，无需重复下载。\n'
+        return 0
     fi
+    if [ "$USE_IMAGE_BUNDLE" -eq 0 ]; then
+        local pull_ok=1
+        images_for_host "$RELEASE_IMAGE" || docker pull "$RELEASE_IMAGE" || pull_ok=0
+        images_for_host "$DB_IMAGE" || docker pull "$DB_IMAGE" || pull_ok=0
+        if [ "$pull_ok" -eq 1 ] && base_images_available; then
+            return 0
+        fi
+    fi
+    arch=$(host_architecture) || { printf '运行底座仅支持 amd64 和 arm64。\n' >&2; return 1; }
+    if images_for_host "$DB_IMAGE"; then
+        stem="tiktok-knowledge-base-v1-linux-$arch-runtime"
+        printf '检测到本机已有 PostgreSQL 17，仅补充精简 Node 运行底座。\n'
+    else
+        stem="tiktok-knowledge-base-v1-linux-$arch-full"
+    fi
+    load_split_image_archive "$BASE_RELEASE_TAG" "$stem" || return 1
+    base_images_available || { printf '运行底座导入后缺少所需架构镜像。\n' >&2; return 1; }
 }
 
-pull_application_image() {
-    if [ "${USE_IMAGE_BUNDLE:-0}" -eq 1 ]; then load_image_bundle; return $?; fi
-    if docker pull "$RELEASE_IMAGE"; then return 0; fi
-    [ "$RELEASE_IMAGE" = "ghcr.io/359073395/tiktok-knowledge:$RELEASE_VERSION" ] || return 1
-    local architecture asset release_url expected actual
-    case "$(uname -m)" in
-        x86_64|amd64) architecture=amd64 ;;
-        aarch64|arm64) architecture=arm64 ;;
-        *) printf '预构建包支持 amd64 和 arm64，请为当前架构自行构建镜像。\n' >&2; return 1 ;;
-    esac
-    asset="tiktok-knowledge-$RELEASE_VERSION-linux-$architecture.tar.gz"
-    release_url="https://github.com/$REPOSITORY/releases/download/tiktok-knowledge-v$RELEASE_VERSION"
-    printf '镜像仓库拉取失败，改从 GitHub Release 下载 %s。\n' "$asset"
-    curl --fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 120 \
-        "$release_url/SHA256SUMS" -o "$WORK_DIR/SHA256SUMS" || return 1
-    curl --fail --show-error --location --retry 3 --connect-timeout 15 --max-time 1800 \
-        "$release_url/$asset" -o "$WORK_DIR/$asset" || return 1
-    expected=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1 }' "$WORK_DIR/SHA256SUMS")
-    [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]] || { printf '发布包校验清单无效。\n' >&2; return 1; }
-    actual=$(sha256sum "$WORK_DIR/$asset" | cut -d ' ' -f 1)
-    [ "${expected,,}" = "$actual" ] || { printf '发布包 SHA256 校验失败。\n' >&2; return 1; }
-    docker load --input "$WORK_DIR/$asset" || return 1
-    rm -f -- "$WORK_DIR/$asset" || return 1
-    docker image inspect "$RELEASE_IMAGE" >/dev/null 2>&1
+fetch_and_stage_app_bundle() {
+    local tag="tiktok-knowledge-v$RELEASE_VERSION"
+    local archive="tiktok-knowledge-app-$RELEASE_VERSION.tar.gz"
+    local manifest="tiktok-knowledge-app-$RELEASE_VERSION.sha256"
+    local expected actual stage
+    fetch_release_asset "$tag" "$manifest" "$WORK_DIR/$manifest" 120 || return 1
+    expected=$(awk -v name="$archive" '$2 == name || $2 == "*" name { print $1 }' "$WORK_DIR/$manifest" | head -n 1)
+    [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]] || { printf '应用更新包校验清单无效。\n' >&2; return 1; }
+    fetch_release_asset "$tag" "$archive" "$WORK_DIR/$archive" 600 || return 1
+    actual=$(sha256sum "$WORK_DIR/$archive" | cut -d ' ' -f 1) || return 1
+    [ "${expected,,}" = "$actual" ] || { printf '应用更新包 SHA256 校验失败。\n' >&2; return 1; }
+
+    stage=$(mktemp -d "$WORK_DIR/app-stage.XXXXXX") || return 1
+    tar --no-same-owner -xzf "$WORK_DIR/$archive" -C "$stage" || { printf '应用更新包解压失败。\n' >&2; return 1; }
+    [ -f "$stage/server.js" ] || { printf '应用更新包缺少 server.js。\n' >&2; return 1; }
+    mkdir -p "$stage/data"
+    chown -R 1001:1001 "$stage"
+    chmod -R a+rX "$stage"
+    rm -f -- "$WORK_DIR/$archive"
+    STAGED_APP_DIR="$stage"
+}
+
+activate_staged_app() {
+    local target_dir="$APP_DIR/releases/$RELEASE_VERSION"
+    local staging_rel=".staging-$RELEASE_VERSION-$$"
+    mkdir -p "$APP_DIR/releases"
+    rm -rf -- "$APP_DIR/releases/$staging_rel"
+    mv "$STAGED_APP_DIR" "$APP_DIR/releases/$staging_rel"
+    rm -rf -- "$target_dir"
+    mv "$APP_DIR/releases/$staging_rel" "$target_dir"
+    ln -sfn "releases/$RELEASE_VERSION" "$APP_DIR/.current.next"
+    mv -Tf "$APP_DIR/.current.next" "$APP_DIR/current"
+}
+
+prune_old_artifacts() {
+    local current_rel previous_rel dir base img
+    current_rel="releases/$RELEASE_VERSION"
+    previous_rel=""
+    if [ -f "$APP_DIR/backups/latest-pre-update/CURRENT_TARGET" ]; then
+        previous_rel=$(tr -d '\r\n' < "$APP_DIR/backups/latest-pre-update/CURRENT_TARGET")
+    fi
+    if [ -d "$APP_DIR/releases" ]; then
+        for dir in "$APP_DIR/releases"/*; do
+            [ -d "$dir" ] || continue
+            base="releases/${dir##*/}"
+            if [ "$base" != "$current_rel" ] && [ "$base" != "$previous_rel" ]; then
+                rm -rf -- "$dir"
+            fi
+        done
+    fi
+    while IFS= read -r img; do
+        [ -n "$img" ] || continue
+        docker image rm "$img" >/dev/null 2>&1 || true
+    done < <(docker image ls --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^(ghcr\.io/359073395/tiktok-knowledge:|postgrest/postgrest:)' || true)
 }
 
 create_environment() {
@@ -497,17 +530,16 @@ wait_database() {
 
 save_update_backup() {
     # An uninstall keeps data but removes containers. Restart the database for its dump.
-    if [ "${USE_IMAGE_BUNDLE:-0}" -eq 1 ]; then
-        compose up -d --no-build --no-recreate --pull never db || die "无法启动现有数据库进行备份。"
-    else
-        compose up -d --no-build --no-recreate db || die "无法启动现有数据库进行备份。"
-    fi
+    compose up -d --no-build --no-recreate --pull never db || die "无法启动现有数据库进行备份。"
     wait_database || die "数据库尚未就绪，更新已停止。"
     mkdir -p "$WORK_DIR/backup"
     cp "$APP_DIR/.env" "$WORK_DIR/backup/.env"
     cp "$APP_DIR/compose.yaml" "$WORK_DIR/backup/compose.yaml"
     [ ! -f "$APP_DIR/VERSION" ] || cp "$APP_DIR/VERSION" "$WORK_DIR/backup/VERSION"
     [ ! -f "$APP_DIR/SOURCE_REF" ] || cp "$APP_DIR/SOURCE_REF" "$WORK_DIR/backup/SOURCE_REF"
+    if [ -L "$APP_DIR/current" ]; then
+        readlink "$APP_DIR/current" > "$WORK_DIR/backup/CURRENT_TARGET"
+    fi
     if ! compose exec -T db pg_dump -U knowledge -d knowledge --format=custom > "$WORK_DIR/backup/database.dump"; then
         die "更新前数据库备份失败，请先恢复数据库服务。"
     fi
@@ -523,25 +555,33 @@ save_update_backup() {
 }
 
 rollback_application() {
-    local previous_image="$1" backup="$APP_DIR/backups/latest-pre-update"
+    local previous_image="$1" backup="$APP_DIR/backups/latest-pre-update" previous_target
     cp "$backup/.env" "$APP_DIR/.env"
     cp "$backup/compose.yaml" "$APP_DIR/compose.yaml"
     [ ! -f "$backup/VERSION" ] || cp "$backup/VERSION" "$APP_DIR/VERSION"
     [ ! -f "$backup/SOURCE_REF" ] || cp "$backup/SOURCE_REF" "$APP_DIR/SOURCE_REF"
+    if [ -f "$backup/CURRENT_TARGET" ]; then
+        previous_target=$(tr -d '\r\n' < "$backup/CURRENT_TARGET")
+        if [ -d "$APP_DIR/$previous_target" ]; then
+            ln -sfn "$previous_target" "$APP_DIR/.current.rollback"
+            mv -Tf "$APP_DIR/.current.rollback" "$APP_DIR/current"
+        fi
+    fi
     [ -z "$previous_image" ] || set_env_value TIKTOK_IMAGE "$previous_image"
-    compose up -d --no-build --pull never && wait_healthy
+    compose up -d --no-build --pull never --remove-orphans && wait_healthy
 }
 
 deploy() {
     local updating=0 previous_image=""
     FIRST_INSTALL=0
+    STAGED_APP_DIR=""
     validate_install_paths
     configure_downloads
     if [ -f "$APP_DIR/compose.yaml" ] && [ -f "$APP_DIR/.env" ]; then updating=1; fi
     if [ "$ACTION" = --update ] && [ "$updating" -eq 0 ]; then die "尚未安装，请先选择安装。"; fi
     download_release
-    # Pull the new image before changing any installed configuration.
-    pull_application_image || die "获取 $RELEASE_VERSION 发布镜像失败，请检查上方下载源、完整镜像包或镜像仓库错误。本次未修改现有配置和数据。"
+    ensure_runtime_base || die "获取运行底座或数据库镜像失败，本次未修改现有配置和数据。"
+    fetch_and_stage_app_bundle || die "获取 $RELEASE_VERSION 应用更新包失败，本次未修改现有配置和数据。"
     command -v python3 >/dev/null || die "账号管理需要 Python 3，请先安装 python3。"
     if [ "$updating" -eq 0 ] && [ -t 0 ] && [ -z "${ADMIN_SETUP_FILE:-}" ]; then
         printf '请设置网站超级管理员的用户名和密码。\n'
@@ -554,14 +594,17 @@ deploy() {
     create_environment
     set_env_value TIKTOK_IMAGE "$RELEASE_IMAGE"
     cp "$WORK_DIR/compose.yaml" "$APP_DIR/compose.yaml"
+    activate_staged_app
     mkdir -p "$APP_DIR/data" "$APP_DIR/postgres"
     chown 1001:1001 "$APP_DIR/data"
     chmod 750 "$APP_DIR/data"
-    if compose config --quiet && prepare_dependency_images && compose up -d --no-build --pull never && wait_healthy; then
+    if compose config --quiet && compose up -d --no-build --pull never --remove-orphans &&
+        compose up -d --no-deps --no-build --pull never --force-recreate app && wait_healthy; then
         save_download_settings
         cp "$WORK_DIR/VERSION" "$APP_DIR/VERSION"
         printf '%s\n' "$SOURCE_REF" > "$APP_DIR/SOURCE_REF"
         install -m 700 "$WORK_DIR/install.sh" "$APP_DIR/install.sh"
+        prune_old_artifacts
         printf 'TikTok 知识系统 %s 已启动，访问端口 %s。\n' "$RELEASE_VERSION" "$(env_value APP_PORT)"
         show_access
         ensure_admin_account || printf '应用已启动。请使用菜单4完成管理员账号设置。\n' >&2
@@ -584,13 +627,13 @@ set_origin() {
     if [ -n "$origin" ]; then validate_origin "$origin" || die "域名地址格式无效。"; fi
     previous=$(env_value SITE_URL)
     set_env_value SITE_URL "$origin"
-    if compose up -d --no-deps --no-build app && wait_healthy; then
+    if compose up -d --no-deps --no-build --pull never app && wait_healthy; then
         printf '访问地址配置已更新。\n'
         show_access
         return
     fi
     set_env_value SITE_URL "$previous"
-    compose up -d --no-deps --no-build app || true
+    compose up -d --no-deps --no-build --pull never app || true
     die "域名配置生效失败，已恢复原访问地址设置。"
 }
 
@@ -689,11 +732,11 @@ restore_database() {
 
 rollback_restore() {
     local backup="$1"
-    compose stop app rest || return 1
+    compose stop app || return 1
     restore_database "$backup/database.dump" || return 1
     rm -rf -- "$APP_DIR/data"
     cp -a "$backup/data" "$APP_DIR/data" || return 1
-    compose up -d --no-build --pull never rest app && wait_healthy
+    compose up -d --no-build --pull never app && wait_healthy
 }
 
 restore_backup() {
@@ -704,11 +747,11 @@ restore_backup() {
     validate_install_paths
     WORK_DIR=$(mktemp -d "$APP_DIR/.deploy.XXXXXX")
     extract_backup "$archive" || die "备份校验未通过。"
-    compose up -d --no-build db || die "数据库启动失败。"
+    compose up -d --no-build --pull never db || die "数据库启动失败。"
     wait_database || die "数据库尚未就绪，恢复已停止。"
     compose exec -T db pg_restore --list < "$WORK_DIR/restore/database.dump" >/dev/null || die "数据库归档校验失败。"
     RESTORE_RESUME=1
-    compose stop app rest || die "无法进入恢复维护状态。"
+    compose stop app || die "无法进入恢复维护状态。"
     candidate="$WORK_DIR/pre-restore"
     mkdir -p "$candidate"
     if ! compose exec -T db pg_dump -U knowledge -d knowledge --format=custom --no-owner --no-acl > "$candidate/database.dump" ||
@@ -727,7 +770,7 @@ restore_backup() {
     if restore_database "$WORK_DIR/restore/database.dump" &&
         rm -rf -- "$APP_DIR/data" && mv "$WORK_DIR/restore/data" "$APP_DIR/data" &&
         chown -R 1001:1001 "$APP_DIR/data" && chmod 750 "$APP_DIR/data" &&
-        compose up -d --no-build --pull never rest app && wait_healthy; then
+        compose up -d --no-build --pull never app && wait_healthy; then
         RESTORE_BACKUP=""
         printf '完整备份已恢复，服务器端口和域名配置已保留。恢复前数据位于 %s。\n' "$backup"
         return
