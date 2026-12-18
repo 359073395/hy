@@ -45,9 +45,11 @@ jobs:
           pnpm build
           bash deploy/package-app.sh --output "$RUNNER_TEMP/app-bundle"
           version=$(tr -d '\r\n' < VERSION)
-          mkdir -p current
-          tar -xzf "$RUNNER_TEMP/app-bundle/tiktok-knowledge-app-$version.tar.gz" -C current
-          sudo chown -R 1001:1001 current
+          mkdir -p "releases/$version"
+          tar -xzf "$RUNNER_TEMP/app-bundle/tiktok-knowledge-app-$version.tar.gz" -C "releases/$version"
+          ln -sfn "releases/$version" current
+          sudo chown -R 1001:1001 releases
+          chmod -R a+rX releases
       - uses: docker/setup-buildx-action@v3
       - name: Build lightweight runtime base container
         uses: docker/build-push-action@v6
@@ -113,8 +115,10 @@ jobs:
           docker compose --project-directory "$legacy" --env-file "$legacy/.env" -f "$legacy/compose.yaml" up -d --wait --wait-timeout 240
           node --env-file="$legacy/.env" tests/integration.mjs --legacy-api
           node --env-file="$legacy/.env" tests/legacy-upgrade.mjs --before
+          version=$(tr -d '\r\n' < VERSION)
           cp compose.yaml "$legacy/compose.yaml"
-          cp -a current "$legacy/current"
+          cp -a releases "$legacy/releases"
+          ln -sfn "releases/$version" "$legacy/current"
           sed -i 's|TIKTOK_IMAGE=ghcr.io/359073395/tiktok-knowledge:0.1.0|TIKTOK_IMAGE=tiktok-knowledge-runtime:test|' "$legacy/.env"
           docker compose --project-directory "$legacy" --env-file "$legacy/.env" -f "$legacy/compose.yaml" up -d --remove-orphans --wait --wait-timeout 240
           node --env-file="$legacy/.env" tests/legacy-upgrade.mjs --after
