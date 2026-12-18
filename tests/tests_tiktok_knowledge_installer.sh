@@ -65,7 +65,7 @@ uname() { printf 'x86_64\n'; }
 docker() {
     case "$1" in
         pull) return 1 ;;
-        load) printf '%s\n' "$*" >> "$TEST_ROOT/loads" ;;
+        load) cat >/dev/null; printf '%s\n' "$*" >> "$TEST_ROOT/loads" ;;
         image)
             [ -f "$TEST_ROOT/base-loaded" ] || return 1
             printf 'linux/amd64\n' ;;
