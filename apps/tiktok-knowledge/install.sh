@@ -71,7 +71,7 @@ validate_install_paths() {
     done
     if [ -L "$APP_DIR/current" ]; then
         target=$(readlink "$APP_DIR/current" || true)
-        [[ "$target" == releases/[a-zA-Z0-9._-]+ ]] || die "current 符号链接目标无效：$target"
+        [[ "$target" =~ ^releases/[a-zA-Z0-9._-]+$ ]] || die "current 符号链接目标无效：$target"
     elif [ -e "$APP_DIR/current" ]; then
         die "安装路径 $APP_DIR/current 必须是符号链接"
     fi
