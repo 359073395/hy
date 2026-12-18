@@ -1,0 +1,67 @@
+name: TikTok Gitee mirror sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: 'App version to mirror (blank uses apps/tiktok-knowledge/VERSION)'
+        required: false
+        default: ''
+        type: string
+      sync_base:
+        description: 'Also mirror tiktok-knowledge-base-v1 release to Gitee'
+        required: false
+        default: true
+        type: boolean
+      gitee_repo:
+        description: 'Target Gitee repository (owner/repo)'
+        required: false
+        default: 'hy91/hy'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tiktok-gitee-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync repository and published GitHub Releases to Gitee
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          APP_VERSION_INPUT: ${{ inputs.app_version }}
+          SYNC_BASE: ${{ inputs.sync_base }}
+          GITEE_REPO: ${{ inputs.gitee_repo }}
+        run: |
+          if [ -z "${GITEE_TOKEN:-}" ]; then
+            echo 'GITEE_TOKEN secret is not configured.' >&2
+            exit 1
+          fi
+          version=${APP_VERSION_INPUT:-$(tr -d '\r\n' < apps/tiktok-knowledge/VERSION)}
+          app_tag="tiktok-knowledge-v$version"
+          mkdir -p "$RUNNER_TEMP/app-release" "$RUNNER_TEMP/base-release"
+          gh release download "$app_tag" --dir "$RUNNER_TEMP/app-release" --clobber
+          python3 apps/tiktok-knowledge/deploy/sync-gitee.py \
+            --repo "$GITEE_REPO" \
+            --bundle-dir "$RUNNER_TEMP/app-release" \
+            --tag "$app_tag" \
+            --name "TikTok 知识系统 $version"
+          if [ "$SYNC_BASE" = true ]; then
+            gh release download 'tiktok-knowledge-base-v1' --dir "$RUNNER_TEMP/base-release" --clobber
+            python3 apps/tiktok-knowledge/deploy/sync-gitee.py \
+              --repo "$GITEE_REPO" \
+              --bundle-dir "$RUNNER_TEMP/base-release" \
+              --tag 'tiktok-knowledge-base-v1' \
+              --name 'TikTok 知识系统基础运行底座 v1' \
+              --notes '固定 Node 24 + PostgreSQL 17 运行底座，供 0.5.0 及后续版本长期复用。' \
+              --skip-branch
+          fi

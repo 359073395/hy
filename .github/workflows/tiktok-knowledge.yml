@@ -239,6 +239,19 @@ jobs:
           image=ghcr.io/359073395/tiktok-knowledge-runtime
           docker buildx imagetools create --tag "$image:1" "$image:1-amd64" "$image:1-arm64"
           gh release create 'tiktok-knowledge-base-v1' base-release/* --target "$GITHUB_SHA" --title 'TikTok 知识系统基础运行底座 v1' --notes '固定 Node 24 + PostgreSQL 17 运行底座，供 0.5.0 及后续版本长期复用。'
+      - name: Sync runtime base release to Gitee (if GITEE_TOKEN configured)
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if [ -n "${GITEE_TOKEN:-}" ]; then
+            python3 apps/tiktok-knowledge/deploy/sync-gitee.py \
+              --bundle-dir base-release \
+              --tag 'tiktok-knowledge-base-v1' \
+              --name 'TikTok 知识系统基础运行底座 v1' \
+              --notes '固定 Node 24 + PostgreSQL 17 运行底座，供 0.5.0 及后续版本长期复用。'
+          else
+            echo 'GITEE_TOKEN secret not configured; skipping automatic Gitee base sync.'
+          fi
 
   release:
     needs: [verify, release-check, publish-base-release]
