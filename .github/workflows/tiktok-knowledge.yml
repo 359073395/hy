@@ -237,8 +237,8 @@ jobs:
           gh release create 'tiktok-knowledge-base-v1' base-release/* --target "$GITHUB_SHA" --title 'TikTok 知识系统基础运行底座 v1' --notes '固定 Node 24 + PostgreSQL 17 运行底座，供 0.5.0 及后续版本长期复用。'
 
   release:
-    needs: [release-check, publish-base-release]
-    if: ${{ !cancelled() && needs.release-check.outputs.needed == 'true' && (needs.release-check.outputs.base_needed == 'false' || needs.publish-base-release.result == 'success') }}
+    needs: [verify, release-check, publish-base-release]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.release-check.outputs.needed == 'true' && (needs.release-check.outputs.base_needed == 'false' || needs.publish-base-release.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -266,11 +266,14 @@ jobs:
           tag="tiktok-knowledge-v$version"
           gh release create "$tag" "$RUNNER_TEMP/release/"* --target "$GITHUB_SHA" --title "TikTok 知识系统 $version" --notes-file RELEASE.md
       - name: Sync repository and ~8 MB bundle to Gitee (if GITEE_TOKEN configured)
-        if: ${{ secrets.GITEE_TOKEN != '' }}
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
-          python3 deploy/sync-gitee.py --bundle-dir "$RUNNER_TEMP/release"
+          if [ -n "${GITEE_TOKEN:-}" ]; then
+            python3 deploy/sync-gitee.py --bundle-dir "$RUNNER_TEMP/release"
+          else
+            echo 'GITEE_TOKEN secret not configured; skipping automatic Gitee sync.'
+          fi
 
   verify-published-installer:
     needs: release
