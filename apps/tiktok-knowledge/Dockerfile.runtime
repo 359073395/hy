@@ -1,0 +1,16 @@
+FROM node:24-alpine3.23 AS nodebin
+
+FROM alpine:3.23
+WORKDIR /app
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0 DATA_DIR=/app/data
+# The database runs in Compose's db service. Web backups only need the matching client.
+RUN apk add --no-cache ca-certificates libstdc++ libatomic postgresql17-client tar gzip \
+    && pg_dump --version | grep -E 'PostgreSQL\) 17\.' \
+    && ! command -v postgres
+COPY --from=nodebin /usr/local/bin/node /usr/local/bin/node
+RUN node --version && addgroup -g 1001 knowledge && adduser -D -H -u 1001 -G knowledge knowledge \
+    && mkdir -p /app /app/data && chown knowledge:knowledge /app /app/data
+USER knowledge
+EXPOSE 3000
+ENTRYPOINT []
+CMD ["node", "server.js"]

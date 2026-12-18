@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { getPool } from '@/lib/server/db';
 import { getCurrentUser, isAdmin } from '@/lib/auth';
 import { uploadMaterial, deleteObject } from '@/lib/storage';
 
@@ -22,13 +22,11 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     if (!isAdmin(user)) return NextResponse.json({ error: '无权限，仅管理员可编辑' }, { status: 403 });
 
     const { id } = await ctx.params;
-    const client = getSupabaseClient();
-    const { data: chapter, error: chErr } = await client
-      .from('chapters')
-      .select('id, module, is_public')
-      .eq('id', id)
-      .single();
-    if (chErr || !chapter) return NextResponse.json({ error: '章节不存在' }, { status: 404 });
+    const { rows } = await getPool().query<{ id: string }>(
+      'SELECT id FROM chapters WHERE id = $1 LIMIT 1',
+      [id],
+    );
+    if (!rows[0]) return NextResponse.json({ error: '章节不存在' }, { status: 404 });
 
     // —— 文件解析与校验：任何异常都转成友好 4xx，绝不抛 500 ——
     let form: FormData;

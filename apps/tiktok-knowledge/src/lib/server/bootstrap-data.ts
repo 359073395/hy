@@ -18,19 +18,6 @@ export async function runDataBootstrap(): Promise<void> {
         await client.query('INSERT INTO schema_migrations(version) VALUES ($1)', [version]);
       }
     }
-    // pg_restore --no-acl recreates tables without API grants, including when migration 001 is already recorded.
-    await client.query(`
-      DO $$ BEGIN
-        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'knowledge_api') THEN
-          CREATE ROLE knowledge_api NOLOGIN;
-        END IF;
-      END $$;
-      GRANT USAGE ON SCHEMA public TO knowledge_api;
-      GRANT SELECT, INSERT, UPDATE, DELETE ON
-        users, sessions, chapters, content_blocks, content_snapshots, audit_logs,
-        materials, exams, questions, exam_records, health_check, knowledge_settings TO knowledge_api;
-      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO knowledge_api;
-    `);
     const initialized = await client.query("SELECT 1 FROM app_state WHERE key = 'admin_initialized'");
     if (initialized.rowCount === 0) {
       const existing = await client.query('SELECT 1 FROM users LIMIT 1');
@@ -47,6 +34,5 @@ export async function runDataBootstrap(): Promise<void> {
       }
       await client.query("INSERT INTO app_state(key, value) VALUES ('admin_initialized', 'true'::jsonb)");
     }
-    await client.query("NOTIFY pgrst, 'reload schema'");
   });
 }

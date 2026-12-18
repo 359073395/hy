@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { getPool } from '@/lib/server/db';
 import { getCurrentUser, isAdmin } from '@/lib/auth';
 import { recommendCandidates } from '@/lib/text-match';
 
@@ -18,20 +18,31 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
   if (!user || !isAdmin(user)) return NextResponse.json({ error: '无权限' }, { status: 403 });
 
   const { id } = await ctx.params;
-  const client = getSupabaseClient();
-  const { data: mat } = await client
-    .from('materials')
-    .select('id, chapter_id, sentence, word, file_type, status')
-    .eq('id', id)
-    .single();
+  const { rows } = await getPool().query<{
+    id: string;
+    chapter_id: string;
+    sentence: string;
+    word: string;
+    file_type: string;
+    status: string;
+    module: string | null;
+    section_no: string | null;
+    title: string | null;
+    html: string | null;
+  }>(
+    `SELECT m.id, m.chapter_id, m.sentence, m.word, m.file_type, m.status,
+            c.module, c.section_no, c.title, b.html
+     FROM materials m
+     LEFT JOIN chapters c ON c.id = m.chapter_id
+     LEFT JOIN content_blocks b ON b.chapter_id = m.chapter_id
+     WHERE m.id = $1
+     LIMIT 1`,
+    [id],
+  );
+  const mat = rows[0];
   if (!mat) return NextResponse.json({ error: '素材不存在' }, { status: 404 });
 
-  const { data: chapter } = await client
-    .from('chapters')
-    .select('id, module, section_no, title')
-    .eq('id', mat.chapter_id)
-    .single();
-  if (!chapter) {
+  if (mat.module === null || mat.section_no === null || mat.title === null) {
     return NextResponse.json({
       chapter_deleted: true,
       chapter_id: mat.chapter_id,
@@ -41,17 +52,11 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
     });
   }
 
-  const { data: block } = await client
-    .from('content_blocks')
-    .select('html')
-    .eq('chapter_id', mat.chapter_id)
-    .single();
-
-  const candidates = recommendCandidates(mat.word, mat.sentence, block?.html ?? '', 3);
+  const candidates = recommendCandidates(mat.word, mat.sentence, mat.html ?? '', 3);
   return NextResponse.json({
     chapter_deleted: false,
     chapter_id: mat.chapter_id,
-    chapter_label: chapterLabel(chapter),
+    chapter_label: chapterLabel({ module: mat.module, section_no: mat.section_no, title: mat.title }),
     old_word: mat.word,
     old_sentence: mat.sentence,
     file_type: mat.file_type,

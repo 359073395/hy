@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { getPool } from '@/lib/server/db';
 import { getCurrentUser, isAdmin } from '@/lib/auth';
 
 export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> }) {
@@ -7,15 +7,19 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
   if (!op || !isAdmin(op)) return NextResponse.json({ error: '无权限' }, { status: 403 });
 
   const { id } = await ctx.params;
-  const client = getSupabaseClient();
-  const { data: block } = await client.from('content_blocks').select('id').eq('chapter_id', id).single();
+  const pool = getPool();
+  const { rows: blockRows } = await pool.query<{ id: string }>(
+    'SELECT id FROM content_blocks WHERE chapter_id = $1 LIMIT 1',
+    [id],
+  );
+  const block = blockRows[0];
 
   if (!block) return NextResponse.json({ snapshots: [] });
-  const { data } = await client
-    .from('content_snapshots')
-    .select('id, version, html, created_at')
-    .eq('content_block_id', block.id)
-    .order('version', { ascending: false })
-    .limit(100);
-  return NextResponse.json({ snapshots: data ?? [] });
+  const { rows } = await pool.query(
+    `SELECT id, version, html, created_at
+     FROM content_snapshots WHERE content_block_id = $1
+     ORDER BY version DESC LIMIT 100`,
+    [block.id],
+  );
+  return NextResponse.json({ snapshots: rows });
 }

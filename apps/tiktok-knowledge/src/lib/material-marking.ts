@@ -33,16 +33,23 @@ export interface MarkTarget {
 }
 
 export function injectWordMarkers(html: string, targets: MarkTarget[]): string {
-  if (!html || targets.length === 0) return html;
-  const box = document.createElement('div');
+  if (!html) return html;
+  // An inert template prevents detached images starting requests before lazy loading is set.
+  const box = document.createElement('template');
   box.innerHTML = html;
-  const root = box;
+  const root = box.content;
+  const images = root.querySelectorAll('img');
+  images.forEach((image) => {
+    image.loading = 'lazy';
+    image.decoding = 'async';
+  });
+  const unmarked = () => images.length ? box.innerHTML : html;
+  if (targets.length === 0) return unmarked();
 
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode: (node) => {
       const p = node.parentElement;
-      if (!p) return NodeFilter.FILTER_REJECT;
-      if (p.closest('.mat-anchor, .mat-chip, .repin-cand, .term-hl, a.term-link, script, style')) return NodeFilter.FILTER_REJECT;
+      if (p?.closest('.mat-anchor, .mat-chip, .repin-cand, .term-hl, a.term-link, script, style')) return NodeFilter.FILTER_REJECT;
       if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
       return NodeFilter.FILTER_ACCEPT;
     },
@@ -62,7 +69,7 @@ export function injectWordMarkers(html: string, targets: MarkTarget[]): string {
     const start = segs.length ? segs[segs.length - 1].end + 1 : 0;
     segs.push({ node, text, start, end: start + text.length });
   }
-  if (segs.length === 0) return html;
+  if (segs.length === 0) return unmarked();
 
   const globalRaw = segs.map((s) => s.text).join(' ');
   const map: number[] = [];
@@ -86,7 +93,7 @@ export function injectWordMarkers(html: string, targets: MarkTarget[]): string {
   const wanted = targets
     .map((t) => ({ ...t, nword: t.word.toLowerCase().replace(/\s+/g, ' ').trim() }))
     .filter((t) => t.nword.length > 0);
-  if (wanted.length === 0) return html;
+  if (wanted.length === 0) return unmarked();
 
   const hits: { word: string; cls: string; chip?: string; attr?: Record<string, string>; nStart: number; nEnd: number }[] = [];
   const claimed = new Set<number>();
@@ -109,7 +116,7 @@ export function injectWordMarkers(html: string, targets: MarkTarget[]): string {
       from = idx + w.nword.length;
     }
   }
-  if (hits.length === 0) return html;
+  if (hits.length === 0) return unmarked();
   hits.sort((a, b) => a.nStart - b.nStart);
 
   const rawRanges = hits.map((h) => ({

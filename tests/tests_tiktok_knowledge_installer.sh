@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+trap 'printf "Installer test failed at line %s\n" "$LINENO" >&2' ERR
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$ROOT/apps/tiktok-knowledge/install.sh"
 TEST_ROOT=$(mktemp -d)
@@ -53,20 +54,22 @@ assert_equal original "$(env_value ADMIN_TOKEN)"
 assert_equal 'sha256:old-image-id' "$(env_value TIKTOK_IMAGE)"
 assert_equal '1.0.0' "$(cat "$APP_DIR/VERSION")"
 
-# Anonymous GHCR failures can use release assets, with SHA validation before docker load.
+# Base release fallback loads split archives only after SHA256 validation.
 WORK_DIR="$TEST_ROOT/release"
 mkdir -p "$WORK_DIR"
-RELEASE_VERSION=0.1.0
-RELEASE_IMAGE="ghcr.io/359073395/tiktok-knowledge:$RELEASE_VERSION"
-MOCK_IMAGE="$TEST_ROOT/image.tar.gz"
+RELEASE_VERSION=0.5.0
+RELEASE_IMAGE="ghcr.io/359073395/tiktok-knowledge-runtime:1"
+MOCK_IMAGE="$TEST_ROOT/base.tar.gz"
 printf 'mock docker save archive' > "$MOCK_IMAGE"
 MOCK_SUM=$(sha256sum "$MOCK_IMAGE" | cut -d ' ' -f 1)
 uname() { printf 'x86_64\n'; }
 docker() {
     case "$1" in
         pull) return 1 ;;
-        load) printf '%s\n' "$*" >> "$TEST_ROOT/loads" ;;
-        image) return 0 ;;
+        load) cat >/dev/null; printf '%s\n' "$*" >> "$TEST_ROOT/loads" ;;
+        image)
+            [ -f "$TEST_ROOT/base-loaded" ] || return 1
+            printf 'linux/amd64\n' ;;
         *) return 1 ;;
     esac
 }
@@ -80,15 +83,18 @@ curl() {
         shift
     done
     case "$url" in
-        */SHA256SUMS) printf '%s  tiktok-knowledge-0.1.0-linux-amd64.tar.gz\n' "$MOCK_SUM" > "$output" ;;
-        *.tar.gz) cp "$MOCK_IMAGE" "$output" ;;
+        */tiktok-knowledge-base-v1/tiktok-knowledge-base-v1-linux-amd64-full.sha256)
+            printf '%s  tiktok-knowledge-base-v1-linux-amd64-full.tar.gz.part-000\n' "$MOCK_SUM" > "$output" ;;
+        */tiktok-knowledge-base-v1/*.part-000) cp "$MOCK_IMAGE" "$output"; touch "$TEST_ROOT/base-loaded" ;;
         *) return 1 ;;
     esac
 }
-pull_application_image >/dev/null
+USE_IMAGE_BUNDLE=0
+ensure_runtime_base >/dev/null
 assert_equal 1 "$(wc -l < "$TEST_ROOT/loads" | tr -d ' ')"
+rm -f "$TEST_ROOT/base-loaded"
 MOCK_SUM=$(printf '0%.0s' {1..64})
-if pull_application_image >/dev/null 2>&1; then exit 1; fi
+if ensure_runtime_base >/dev/null 2>&1; then exit 1; fi
 assert_equal 1 "$(wc -l < "$TEST_ROOT/loads" | tr -d ' ')"
 
 # Interrupted HTTP bodies never become completed files, and retries are bounded.
@@ -171,8 +177,18 @@ download_release() {
     printf 'services: {}\n' > "$WORK_DIR/compose.yaml"
     cp "$ROOT/apps/tiktok-knowledge/install.sh" "$WORK_DIR/install.sh"
 }
-pull_application_image() { return 0; }
-docker() { printf 'sha256:previous-image\n'; }
+ensure_runtime_base() { return 0; }
+fetch_and_stage_app_bundle() {
+    STAGED_APP_DIR=$(mktemp -d "$WORK_DIR/app-stage.XXXXXX")
+    printf 'console.log(%q);\n' "$RELEASE_VERSION" > "$STAGED_APP_DIR/server.js"
+    mkdir -p "$STAGED_APP_DIR/data"
+}
+docker() {
+    case "$1" in
+        inspect) printf 'sha256:previous-image\n' ;;
+        image) return 0 ;;
+    esac
+}
 compose() {
     printf '%s\n' "$*" >> "$TEST_ROOT/compose-calls"
     if [[ "$*" == *pg_dump* ]]; then printf 'database dump'; fi
@@ -248,15 +264,18 @@ cleanup
 MOCK_VERSION=0.2.0
 MOCK_FAIL_HEALTH=1
 ACTION=--update
-if (deploy) >/dev/null 2>&1; then exit 1; fi
+if (deploy) >"$TEST_ROOT/rollback-deploy.log" 2>&1; then exit 1; fi
+if [ "$(env_value TIKTOK_IMAGE)" != 'sha256:previous-image' ]; then
+    cat "$TEST_ROOT/rollback-deploy.log" >&2
+fi
 assert_equal "$original_token" "$(env_value ADMIN_TOKEN)"
 assert_equal 'sha256:previous-image' "$(env_value TIKTOK_IMAGE)"
 assert_equal 0.1.0 "$(cat "$APP_DIR/VERSION")"
 assert_equal 'database dump' "$(cat "$APP_DIR/backups/latest-pre-update/database.dump")"
-grep -q '^up -d --no-build --no-recreate db$' "$TEST_ROOT/compose-calls"
+grep -q '^up -d --no-build --no-recreate --pull never db$' "$TEST_ROOT/compose-calls"
 
-# A missing initial release or failed image pull cannot alter existing credentials.
-pull_application_image() { return 1; }
+# A missing initial release or failed bundle download cannot alter existing credentials.
+fetch_and_stage_app_bundle() { return 1; }
 cp "$APP_DIR/.env" "$TEST_ROOT/environment-before-pull"
 cp "$APP_DIR/compose.yaml" "$TEST_ROOT/compose-before-pull"
 if (deploy) >"$TEST_ROOT/missing-release.log" 2>&1; then exit 1; fi
@@ -424,7 +443,7 @@ assert_equal 'previous data' "$(cat "$APP_DIR/backups/latest-pre-restore/data/pr
 assert_equal target-token "$(env_value ADMIN_TOKEN)"
 assert_equal 'https://target.example' "$(env_value SITE_URL)"
 grep -q 'pg_isready -h 127.0.0.1' "$TEST_ROOT/restore-calls"
-grep -q 'stop app rest' "$TEST_ROOT/restore-calls"
+grep -q 'stop app' "$TEST_ROOT/restore-calls"
 cleanup
 
 # A failed restored application's health check restores both its former database and files.
@@ -442,15 +461,16 @@ assert_equal 'data before failed restore' "$(cat "$APP_DIR/data/image.txt")"
 assert_equal 'PGDMPdatabase before failed restore' "$(cat "$TEST_ROOT/current-database")"
 assert_equal target-token "$(env_value ADMIN_TOKEN)"
 
-# Domestic installs and local image bundles never contact foreign registries.
+# Domestic installs and updates reuse base images and fetch only the ~8 MB app tarball.
 (
+trap 'printf "Domestic subshell failed at line %s\n" "$LINENO" >&2' ERR
 source "$ROOT/apps/tiktok-knowledge/install.sh"
 unset TIKTOK_SOURCE TIKTOK_GITEE_REPOSITORY TIKTOK_BUNDLE_BASE TIKTOK_BUNDLE_DIR TIKTOK_IMAGE
 APP_DIR="$TEST_ROOT/domestic-install"
 mkdir -p "$APP_DIR/data" "$TEST_ROOT/bundle-origin"
 printf 'ADMIN_TOKEN=unchanged-token\nPOSTGRES_PASSWORD=unchanged-password\nSITE_URL=https://existing.example\nAPP_PORT=8791\nTIKTOK_IMAGE=old-image\n' > "$APP_DIR/.env"
 printf 'services: {}\n' > "$APP_DIR/compose.yaml"
-printf '0.3.0\n' > "$APP_DIR/VERSION"
+printf '0.3.4\n' > "$APP_DIR/VERSION"
 printf 'existing uploaded image' > "$APP_DIR/data/keep.txt"
 printf 'existing employee and exam data' > "$TEST_ROOT/domestic-database"
 cp "$APP_DIR/.env" "$TEST_ROOT/domestic-original-env"
@@ -460,14 +480,23 @@ assert_equal 0 "$SAVE_DOWNLOAD_SETTINGS"
 TIKTOK_SOURCE=github TIKTOK_GITEE_REPOSITORY=hy91/hy configure_downloads
 assert_equal 0 "$SAVE_DOWNLOAD_SETTINGS"
 
-stem=tiktok-knowledge-0.3.1-linux-amd64-full
-printf 'first image archive portion' > "$TEST_ROOT/bundle-origin/$stem.tar.gz.part-000"
-printf 'second image archive portion' > "$TEST_ROOT/bundle-origin/$stem.tar.gz.part-001"
+base_stem=tiktok-knowledge-base-v1-linux-amd64-runtime
+printf 'first runtime archive portion' > "$TEST_ROOT/bundle-origin/$base_stem.tar.gz.part-000"
+printf 'second runtime archive portion' > "$TEST_ROOT/bundle-origin/$base_stem.tar.gz.part-001"
 for part in 000 001; do
-    sum=$(sha256sum "$TEST_ROOT/bundle-origin/$stem.tar.gz.part-$part" | cut -d ' ' -f 1)
-    printf '%s  %s.tar.gz.part-%s\n' "$sum" "$stem" "$part"
-done > "$TEST_ROOT/bundle-origin/$stem.sha256"
-cat "$TEST_ROOT/bundle-origin/$stem.tar.gz.part-000" "$TEST_ROOT/bundle-origin/$stem.tar.gz.part-001" > "$TEST_ROOT/expected-full-archive"
+    sum=$(sha256sum "$TEST_ROOT/bundle-origin/$base_stem.tar.gz.part-$part" | cut -d ' ' -f 1)
+    printf '%s  %s.tar.gz.part-%s\n' "$sum" "$base_stem" "$part"
+done > "$TEST_ROOT/bundle-origin/$base_stem.sha256"
+cat "$TEST_ROOT/bundle-origin/$base_stem.tar.gz.part-000" "$TEST_ROOT/bundle-origin/$base_stem.tar.gz.part-001" > "$TEST_ROOT/expected-runtime-archive"
+
+mkdir -p "$TEST_ROOT/app-src"
+printf 'console.log("0.5.0");\n' > "$TEST_ROOT/app-src/server.js"
+tar -czf "$TEST_ROOT/bundle-origin/tiktok-knowledge-app-0.5.0.tar.gz" -C "$TEST_ROOT/app-src" .
+(cd "$TEST_ROOT/bundle-origin" && sha256sum "tiktok-knowledge-app-0.5.0.tar.gz" > "tiktok-knowledge-app-0.5.0.sha256")
+cp "$TEST_ROOT/bundle-origin/tiktok-knowledge-app-0.5.0.sha256" "$TEST_ROOT/valid-app.sha256"
+cp "$TEST_ROOT/bundle-origin/$base_stem.sha256" "$TEST_ROOT/valid-bundle.sha256"
+
+chown() { :; }
 curl() {
     local url='' output='' file
     while [ "$#" -gt 0 ]; do
@@ -481,10 +510,13 @@ curl() {
         https://gitee.com/hy91/hy/raw/cccccccccccccccccccccccccccccccccccccccc/apps/tiktok-knowledge/*)
             file="${url##*/}"
             if [ "$file" = install.sh ] && [ "${MOCK_BAD_INSTALLER:-0}" -eq 1 ]; then printf '<html>Login required</html>\n' > "$output"
-            elif [ "$file" = VERSION ]; then printf '0.3.1\n' > "$output"
+            elif [ "$file" = VERSION ]; then printf '%s\n' "${MOCK_REMOTE_VERSION:-0.5.0}" > "$output"
             else cp "$ROOT/apps/tiktok-knowledge/$file" "$output"
             fi ;;
-        https://gitee.com/hy91/hy/releases/download/tiktok-knowledge-v0.3.1/*)
+        https://gitee.com/hy91/hy/releases/download/tiktok-knowledge-base-v1/*|\
+        https://gitee.com/hy91/hy/releases/download/tiktok-knowledge-v*/*|\
+        https://downloads.example/releases/tiktok-knowledge-base-v1/*|\
+        https://downloads.example/releases/tiktok-knowledge-v*/*)
             cp "$TEST_ROOT/bundle-origin/${url##*/}" "$output" ;;
         *) printf 'Unexpected network request: %s\n' "$url" >&2; return 1 ;;
     esac
@@ -492,10 +524,14 @@ curl() {
 docker() {
     printf '%s\n' "$*" >> "$TEST_ROOT/domestic-docker"
     case "$1" in
-        image) [ -f "$TEST_ROOT/bundle-loaded" ] || return 1; printf '%s\n' "${MOCK_BUNDLE_PLATFORM:-linux/amd64}" ;;
+        image)
+            if [ "$2" = ls ]; then return 0; fi
+            if [[ "$5" == *runtime* ]] && [ ! -f "$TEST_ROOT/runtime-loaded" ]; then return 1; fi
+            if [[ "$5" == postgres:17-alpine ]] && [ "${MOCK_DB_PRESENT:-1}" -eq 0 ] && [ ! -f "$TEST_ROOT/runtime-loaded" ]; then return 1; fi
+            printf '%s\n' "${MOCK_BUNDLE_PLATFORM:-linux/amd64}" ;;
         load)
-            cmp "$3" "$TEST_ROOT/expected-full-archive" || return 1
-            touch "$TEST_ROOT/bundle-loaded" ;;
+            cmp - "$TEST_ROOT/expected-runtime-archive" || return 1
+            touch "$TEST_ROOT/runtime-loaded" ;;
         inspect) printf 'sha256:old-image-id\n' ;;
         *) printf 'Unexpected Docker command: %s\n' "$*" >&2; return 1 ;;
     esac
@@ -523,17 +559,17 @@ assert_equal 'existing employee and exam data' "$(cat "$TEST_ROOT/domestic-datab
 assert_equal gitee "$(env_value TIKTOK_SOURCE)"
 assert_equal hy91/hy "$(env_value TIKTOK_GITEE_REPOSITORY)"
 assert_equal 'https://gitee.com/hy91/hy/releases/download' "$(env_value TIKTOK_BUNDLE_BASE)"
+assert_equal 'releases/0.5.0' "$(readlink "$APP_DIR/current")"
 cmp "$APP_DIR/backups/latest-pre-update/.env" "$TEST_ROOT/domestic-original-env"
 grep -q '^up -d --no-build --no-recreate --pull never db$' "$TEST_ROOT/domestic-compose"
 if grep -q '^pull ' "$TEST_ROOT/domestic-docker" "$TEST_ROOT/domestic-compose"; then exit 1; fi
-grep -Fq 'image inspect --format {{.Os}}/{{.Architecture}} ghcr.io/359073395/tiktok-knowledge:0.3.1' "$TEST_ROOT/domestic-docker"
-grep -Fq 'image inspect --format {{.Os}}/{{.Architecture}} postgres:17-alpine' "$TEST_ROOT/domestic-docker"
-grep -Fq 'image inspect --format {{.Os}}/{{.Architecture}} postgrest/postgrest:v16.5' "$TEST_ROOT/domestic-docker"
-if MOCK_BUNDLE_PLATFORM=linux/arm64 bundle_images_available; then exit 1; fi
+grep -Fq 'tiktok-knowledge-base-v1-linux-amd64-runtime' "$TEST_ROOT/domestic-downloads"
+grep -Fq 'tiktok-knowledge-app-0.5.0.tar.gz' "$TEST_ROOT/domestic-downloads"
+if MOCK_BUNDLE_PLATFORM=linux/arm64 base_images_available; then exit 1; fi
 if grep -Eq 'github|ghcr|docker.io' "$TEST_ROOT/domestic-downloads"; then exit 1; fi
 cleanup
 
-# A later direct --update reuses the saved source; existing images need no bundle download.
+# A later update downloads ONLY the ~8 MB app tarball and performs ZERO docker loads.
 unset TIKTOK_SOURCE
 configure_downloads
 assert_equal gitee "$DOWNLOAD_SOURCE"
@@ -541,16 +577,19 @@ cp "$APP_DIR/.env" "$TEST_ROOT/domestic-saved-env"
 if (MOCK_BAD_INSTALLER=1 deploy) >/dev/null 2>&1; then exit 1; fi
 cmp "$APP_DIR/.env" "$TEST_ROOT/domestic-saved-env"
 : > "$TEST_ROOT/domestic-downloads"
+: > "$TEST_ROOT/domestic-docker"
 deploy >/dev/null
 cmp "$APP_DIR/.env" "$TEST_ROOT/domestic-saved-env"
-if grep -q '/releases/download/' "$TEST_ROOT/domestic-downloads"; then exit 1; fi
+if grep -q 'tiktok-knowledge-base-v1' "$TEST_ROOT/domestic-downloads"; then exit 1; fi
+if grep -q '^load' "$TEST_ROOT/domestic-docker"; then exit 1; fi
+grep -Fq 'tiktok-knowledge-app-0.5.0.tar.gz' "$TEST_ROOT/domestic-downloads"
 cleanup
 TIKTOK_SOURCE=github configure_downloads
 assert_equal github "$DOWNLOAD_SOURCE"
 configure_downloads
 assert_equal gitee "$DOWNLOAD_SOURCE"
 
-# Failed health after changing source settings restores the original complete .env.
+# Failed health after changing source settings restores the original complete .env and current symlink.
 TIKTOK_GITEE_REPOSITORY=hy91/hy
 TIKTOK_BUNDLE_BASE=https://downloads.example/releases
 wait_healthy() {
@@ -565,52 +604,42 @@ unset TIKTOK_GITEE_REPOSITORY TIKTOK_BUNDLE_BASE
 wait_healthy() { return 0; }
 
 # Local copied bundles work without any image-network calls and never persist their path.
-rm -f "$TEST_ROOT/bundle-loaded"
 TIKTOK_BUNDLE_DIR="$TEST_ROOT/bundle-origin"
 deploy >/dev/null
 if grep -q '^TIKTOK_BUNDLE_DIR=' "$APP_DIR/.env"; then exit 1; fi
 cleanup
 
-# A local bundle also selects registry-free image loading when the source is GitHub.
-TIKTOK_SOURCE=github configure_downloads
-assert_equal 1 "$USE_IMAGE_BUNDLE"
-configure_downloads
-rm -f "$TEST_ROOT/bundle-loaded"
+# Corrupt app bundle fails SHA256 before backups or symlink changes.
+unset TIKTOK_BUNDLE_DIR
 cp "$APP_DIR/.env" "$TEST_ROOT/before-broken-bundle-env"
 cp "$APP_DIR/compose.yaml" "$TEST_ROOT/before-broken-bundle-compose"
-cp "$TEST_ROOT/bundle-origin/$stem.sha256" "$TEST_ROOT/valid-bundle.sha256"
-
-# A transport-successful corrupt part must fail SHA before backups or docker load.
-unset TIKTOK_BUNDLE_DIR
-printf 'corrupt payload' > "$TEST_ROOT/bundle-origin/$stem.tar.gz.part-001"
+printf 'corrupt app payload' > "$TEST_ROOT/bundle-origin/tiktok-knowledge-app-0.5.0.tar.gz"
 : > "$TEST_ROOT/domestic-compose"
-: > "$TEST_ROOT/domestic-docker"
 if (deploy) > "$TEST_ROOT/broken-bundle.log" 2>&1; then exit 1; fi
 grep -q 'SHA256' "$TEST_ROOT/broken-bundle.log"
 cmp "$APP_DIR/.env" "$TEST_ROOT/before-broken-bundle-env"
 cmp "$APP_DIR/compose.yaml" "$TEST_ROOT/before-broken-bundle-compose"
 [ ! -s "$TEST_ROOT/domestic-compose" ]
-if grep -q '^load ' "$TEST_ROOT/domestic-docker"; then exit 1; fi
 
-# Reject empty, path-traversal, duplicate, out-of-order and non-contiguous manifests.
+# Reject empty, path-traversal, duplicate, out-of-order and non-contiguous base manifests.
+rm -f "$TEST_ROOT/runtime-loaded"
 TIKTOK_BUNDLE_DIR="$TEST_ROOT/bundle-origin"
-printf 'second image archive portion' > "$TEST_ROOT/bundle-origin/$stem.tar.gz.part-001"
+printf 'second runtime archive portion' > "$TEST_ROOT/bundle-origin/$base_stem.tar.gz.part-001"
 configure_downloads
 WORK_DIR=$(mktemp -d "$APP_DIR/.deploy.XXXXXX")
-RELEASE_VERSION=0.3.1
-RELEASE_IMAGE=ghcr.io/359073395/tiktok-knowledge:0.3.1
+RELEASE_VERSION=0.5.0
+RELEASE_IMAGE=ghcr.io/359073395/tiktok-knowledge-runtime:1
 sum=$(printf '0%.0s' {1..64})
 for malformed in empty traversal duplicate gap reversed; do
     case "$malformed" in
-        empty) : > "$TEST_ROOT/bundle-origin/$stem.sha256" ;;
-        traversal) printf '%s  ../outside\n' "$sum" > "$TEST_ROOT/bundle-origin/$stem.sha256" ;;
-        duplicate) head -n 1 "$TEST_ROOT/valid-bundle.sha256" > "$TEST_ROOT/bundle-origin/$stem.sha256"; head -n 1 "$TEST_ROOT/valid-bundle.sha256" >> "$TEST_ROOT/bundle-origin/$stem.sha256" ;;
-        gap) sed 's/part-001/part-002/' "$TEST_ROOT/valid-bundle.sha256" > "$TEST_ROOT/bundle-origin/$stem.sha256" ;;
-        reversed) tail -n 1 "$TEST_ROOT/valid-bundle.sha256" > "$TEST_ROOT/bundle-origin/$stem.sha256"; head -n 1 "$TEST_ROOT/valid-bundle.sha256" >> "$TEST_ROOT/bundle-origin/$stem.sha256" ;;
+        empty) : > "$TEST_ROOT/bundle-origin/$base_stem.sha256" ;;
+        traversal) printf '%s  ../outside\n' "$sum" > "$TEST_ROOT/bundle-origin/$base_stem.sha256" ;;
+        duplicate) head -n 1 "$TEST_ROOT/valid-bundle.sha256" > "$TEST_ROOT/bundle-origin/$base_stem.sha256"; head -n 1 "$TEST_ROOT/valid-bundle.sha256" >> "$TEST_ROOT/bundle-origin/$base_stem.sha256" ;;
+        gap) sed 's/part-001/part-002/' "$TEST_ROOT/valid-bundle.sha256" > "$TEST_ROOT/bundle-origin/$base_stem.sha256" ;;
+        reversed) tail -n 1 "$TEST_ROOT/valid-bundle.sha256" > "$TEST_ROOT/bundle-origin/$base_stem.sha256"; head -n 1 "$TEST_ROOT/valid-bundle.sha256" >> "$TEST_ROOT/bundle-origin/$base_stem.sha256" ;;
     esac
-    if load_image_bundle >/dev/null 2>&1; then printf 'Accepted invalid bundle: %s\n' "$malformed" >&2; exit 1; fi
+    if load_split_image_archive tiktok-knowledge-base-v1 "$base_stem" >/dev/null 2>&1; then printf 'Accepted invalid bundle: %s\n' "$malformed" >&2; exit 1; fi
 done
-if grep -q '^load ' "$TEST_ROOT/domestic-docker"; then exit 1; fi
 cleanup
 )
 

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/storage/database/supabase-client';
+import { getPool } from '@/lib/server/db';
 import { getCurrentUser, isAdmin } from '@/lib/auth';
 import { prependSignedUrl } from '@/lib/storage';
 import { mismatchReason, recommendCandidates } from '@/lib/text-match';
@@ -16,43 +16,44 @@ export async function GET(_req: Request) {
   const user = await getCurrentUser();
   if (!user || !isAdmin(user)) return NextResponse.json({ error: '无权限' }, { status: 403 });
 
-  const client = getSupabaseClient();
-  const { data } = await client
-    .from('materials')
-    .select('id, chapter_id, sentence, word, file_type, file_key, uploader_id, status, created_at')
-    .eq('status', 're_pending')
-    .order('created_at', { ascending: false });
+  const { rows: mats } = await getPool().query<{
+    id: string;
+    chapter_id: string;
+    sentence: string;
+    word: string;
+    file_type: string;
+    file_key: string;
+    created_at: string;
+    module: string | null;
+    section_no: string | null;
+    title: string | null;
+    html: string | null;
+  }>(
+    `SELECT m.id, m.chapter_id, m.sentence, m.word, m.file_type, m.file_key, m.created_at,
+            c.module, c.section_no, c.title, b.html
+     FROM materials m
+     LEFT JOIN chapters c ON c.id = m.chapter_id
+     LEFT JOIN content_blocks b ON b.chapter_id = m.chapter_id
+     WHERE m.status = 're_pending'
+     ORDER BY m.created_at DESC`,
+  );
 
-  const mats = data ?? [];
   if (mats.length === 0) return NextResponse.json({ materials: [] });
-
-  const chapterIds = Array.from(new Set(mats.map((m) => m.chapter_id).filter(Boolean))) as string[];
-  const [{ data: chapters }, { data: blocks }] = await Promise.all([
-    chapterIds.length
-      ? client.from('chapters').select('id, module, section_no, title').in('id', chapterIds)
-      : Promise.resolve({ data: [] as { id: string; module: string; section_no: string; title: string }[] }),
-    chapterIds.length
-      ? client.from('content_blocks').select('chapter_id, html, version').in('chapter_id', chapterIds)
-      : Promise.resolve({ data: [] as { chapter_id: string; html: string; version: number }[] }),
-  ]);
-
-  const chapterMap = new Map((chapters ?? []).map((c) => [c.id, c]));
-  const blockMap = new Map((blocks ?? []).map((b) => [b.chapter_id, b]));
 
   const result = await Promise.all(
     mats.map(async (m) => {
-      const chapter = chapterMap.get(m.chapter_id) ?? null;
-      const block = blockMap.get(m.chapter_id) ?? null;
-      const currentHtml = block?.html ?? '';
-      const deleted = !chapter;
+      const deleted = m.module === null || m.section_no === null || m.title === null;
+      const currentHtml = m.html ?? '';
       const candidates = deleted ? [] : recommendCandidates(m.word, m.sentence, currentHtml, 3);
       const url = await prependSignedUrl(m.file_key);
       return {
         id: m.id,
         chapter_id: m.chapter_id,
         chapter_deleted: deleted,
-        chapter_label: chapter ? chapterLabel(chapter) : `原章节（${m.chapter_id.slice(0, 8)}…）已删除`,
-        module: chapter?.module ?? null,
+        chapter_label: !deleted
+          ? chapterLabel({ module: m.module!, section_no: m.section_no!, title: m.title! })
+          : `原章节（${m.chapter_id.slice(0, 8)}…）已删除`,
+        module: m.module ?? null,
         sentence: m.sentence,
         word: m.word,
         file_type: m.file_type,

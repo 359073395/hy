@@ -2,6 +2,7 @@ import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
+import { verifyManualLoading } from './manual-loading.mjs';
 
 const base = process.env.TEST_URL || 'http://127.0.0.1:8791';
 const adminUsername = process.env.TEST_ADMIN_USERNAME;
@@ -140,6 +141,7 @@ try {
   assert.equal(new URL(page.url()).pathname, '/admin/login');
   await page.screenshot({ path: 'test-results/admin-login.png', fullPage: true });
   await signInAdmin();
+  await verifyManualLoading(browser, base);
   await page.goto(base + '/manual');
   await page.getByText('CI updated chapter', { exact: false }).first().waitFor();
   assert.equal(await page.locator('.path-card').count(), 9);

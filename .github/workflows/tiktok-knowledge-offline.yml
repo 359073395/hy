@@ -7,6 +7,14 @@ on:
         description: 'Published application version (blank uses VERSION)'
         required: false
         type: string
+      include_base:
+        description: 'Also package permanent v1 runtime + PostgreSQL 17 base archives'
+        type: boolean
+        default: false
+      preview:
+        description: 'Test this checkout without publishing'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,7 +24,50 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  package:
+  package-app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/tiktok-knowledge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Select the published version
+        id: version
+        shell: bash
+        run: |
+          version=${REQUESTED_VERSION:-$(tr -d '\r\n' < VERSION)}
+          if [ "${{ inputs.preview }}" = true ]; then
+            [ -z "$REQUESTED_VERSION" ] || exit 1
+            version="$version-preview.${GITHUB_SHA:0:10}"
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]] || { echo 'Invalid version'; exit 1; }
+          printf 'VERSION=%s\n' "$version" >> "$GITHUB_ENV"
+          printf 'value=%s\n' "$version" >> "$GITHUB_OUTPUT"
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+      - name: Build and package architecture-independent ~8 MB app bundle
+        run: |
+          corepack enable
+          corepack prepare pnpm@11.25.0 --activate
+          pnpm install --frozen-lockfile
+          pnpm build
+          bash -n deploy/package-app.sh
+          bash deploy/package-app.sh --version "$VERSION" --output "$RUNNER_TEMP/offline-package"
+          ls -lh "$RUNNER_TEMP/offline-package"
+      - uses: actions/upload-artifact@v4
+        if: '!inputs.preview'
+        with:
+          name: tiktok-app-${{ steps.version.outputs.value }}
+          path: ${{ runner.temp }}/offline-package/*
+          compression-level: 0
+          retention-days: 7
+
+  package-base:
+    if: inputs.include_base
     strategy:
       fail-fast: false
       matrix:
@@ -26,65 +77,21 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 25
     env:
-      REQUESTED_VERSION: ${{ inputs.version }}
       ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
-      - name: Select the published version
-        id: version
-        shell: bash
+      - name: Build runtime base and load PostgreSQL 17
         run: |
-          version=${REQUESTED_VERSION:-$(tr -d '\r\n' < apps/tiktok-knowledge/VERSION)}
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]] || { echo 'Invalid version'; exit 1; }
-          printf 'VERSION=%s\n' "$version" >> "$GITHUB_ENV"
-          printf 'value=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - name: Load the published application and dependency images
-        shell: bash
-        run: |
-          image="ghcr.io/359073395/tiktok-knowledge:$VERSION"
-          if ! docker pull --platform "linux/$ARCH" "$image"; then
-            asset="tiktok-knowledge-$VERSION-linux-$ARCH.tar.gz"
-            release="https://github.com/359073395/hy/releases/download/tiktok-knowledge-v$VERSION"
-            download=$(mktemp -d "$RUNNER_TEMP/tiktok-release.XXXXXX")
-            curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 "$release/SHA256SUMS" -o "$download/SHA256SUMS"
-            expected=$(awk -v name="$asset" '$2 == name || $2 == "*" name {print $1}' "$download/SHA256SUMS")
-            [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]] || { echo 'Invalid release checksum'; exit 1; }
-            curl -fSL --retry 3 --connect-timeout 15 --max-time 1200 "$release/$asset" -o "$download/$asset"
-            printf '%s  %s\n' "$expected" "$download/$asset" | sha256sum --check -
-            docker load --input "$download/$asset"
-          fi
+          docker build -f apps/tiktok-knowledge/Dockerfile.runtime -t ghcr.io/359073395/tiktok-knowledge-runtime:1 apps/tiktok-knowledge
           docker pull --platform "linux/$ARCH" postgres:17-alpine
-          docker pull --platform "linux/$ARCH" postgrest/postgrest:v16.5
-      - name: Package three images into Gitee-sized attachments
-        shell: bash
-        run: |
-          bash -n apps/tiktok-knowledge/deploy/package-offline.sh
-          bash apps/tiktok-knowledge/deploy/package-offline.sh --version "$VERSION" --arch "$ARCH" --output "$RUNNER_TEMP/offline-package"
-      - name: Verify checksums and reconstruct the image archive
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP/offline-package"
-          prefix="tiktok-knowledge-$VERSION-linux-$ARCH-full"
-          sha256sum --check "$prefix.sha256"
-          for part in "$prefix.tar.gz.part-"[0-9][0-9][0-9]; do
-            [ "$(stat -c %s "$part")" -lt 100000000 ] || { echo 'Attachment exceeds 100 MB'; exit 1; }
-          done
-          images=("ghcr.io/359073395/tiktok-knowledge:$VERSION" postgres:17-alpine postgrest/postgrest:v16.5)
-          docker image inspect --format '{{.Id}}' "${images[@]}" > "$RUNNER_TEMP/image-ids-before"
-          docker image rm "${images[@]}"
-          cat "$prefix.tar.gz.part-"[0-9][0-9][0-9] | gzip -dc | docker load
-          docker image inspect --format '{{.Id}}' "${images[@]}" > "$RUNNER_TEMP/image-ids-after"
-          cmp "$RUNNER_TEMP/image-ids-before" "$RUNNER_TEMP/image-ids-after"
-          for image in "${images[@]}"; do
-            [ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH" ]
-          done
-          du -ch "$prefix"* | tail -n 1 >> "$GITHUB_STEP_SUMMARY"
+          bash -n apps/tiktok-knowledge/deploy/package-base.sh
+          bash apps/tiktok-knowledge/deploy/package-base.sh --runtime-tag 1 --arch "$ARCH" --output "$RUNNER_TEMP/base-package"
       - uses: actions/upload-artifact@v4
+        if: '!inputs.preview'
         with:
-          name: tiktok-offline-${{ steps.version.outputs.value }}-${{ matrix.arch }}
-          path: ${{ runner.temp }}/offline-package/*
-          if-no-files-found: error
+          name: tiktok-base-${{ matrix.arch }}
+          path: ${{ runner.temp }}/base-package/*
           compression-level: 0
           retention-days: 7

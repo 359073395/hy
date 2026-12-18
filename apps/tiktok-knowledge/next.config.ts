@@ -2,6 +2,7 @@ import type { NextConfig } from 'next';
 
 const config: NextConfig = {
   output: 'standalone',
+  images: { unoptimized: true },
   serverExternalPackages: ['pg'],
   poweredByHeader: false,
   experimental: { proxyClientMaxBodySize: '48mb' },

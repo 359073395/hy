@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentPropsWithRef } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Watermark from '@/components/watermark';
 import MaterialViewer, { ImageLightbox, esc } from '@/components/material-viewer';
@@ -49,6 +49,32 @@ interface RepinState {
   oldSentence: string;
   chapterDeleted: boolean;
   candidates: RepinCandidate[];
+}
+
+// 只在正文、素材或重挂候选变化时重新标记。编辑器由草稿逻辑管理原始 HTML。
+function LessonBody({ chapter, repin, ...props }: ComponentPropsWithRef<'div'> & {
+  chapter: ChapterDTO;
+  repin: RepinState | null;
+}) {
+  const { html, materials } = chapter;
+  const marked = useMemo(() => {
+    if (typeof document === 'undefined') return html;
+    try {
+      return injectWordMarkers(html, repin
+        ? repin.candidates.map(({ word }) => ({ word, className: 'repin-cand' }))
+        : [
+            ...materials.map((m) => ({
+              word: m.word,
+              className: 'mat-anchor',
+              chip: materialChipSvg(m.file_type === 'image' ? 'image' : 'video'),
+            })),
+            ...TERM_HL_TARGETS,
+          ]);
+    } catch {
+      return html;
+    }
+  }, [html, materials, repin]);
+  return <div {...props} dangerouslySetInnerHTML={props.contentEditable ? undefined : { __html: marked }} />;
 }
 
 const MODULE_ORDER = ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7', 'M8', 'APPENDIX'] as const;
@@ -657,36 +683,6 @@ function ManualPageInner() {
     if (!confirmDiscard()) return;
     await performLogout();
   };
-
-  // —— 每个小节的字符串级标记 HTML（React 管，重渲染/播放/翻章/刷新后稳定） ——
-  const lessonHtml = useCallback(
-    (c: ChapterDTO): string => {
-      if (editChapterId === c.id) return c.html; // 编辑态用原始 html
-      if (typeof document === 'undefined') return c.html;
-      try {
-        if (repin) {
-          return injectWordMarkers(
-            c.html,
-            repin.candidates.map((cd) => ({ word: cd.word, className: 'repin-cand' })),
-          );
-        }
-        return injectWordMarkers(
-          c.html,
-          [
-            ...c.materials.map((m) => ({
-              word: m.word,
-              className: 'mat-anchor',
-              chip: materialChipSvg(m.file_type === 'image' ? 'image' : 'video'),
-            })),
-            ...TERM_HL_TARGETS,
-          ],
-        );
-      } catch {
-        return c.html;
-      }
-    },
-    [editChapterId, repin],
-  );
 
   // —— 重挂挂接 ——
   const doRepin = useCallback(
@@ -1441,7 +1437,9 @@ function ManualPageInner() {
                       </span>
                     )}
                   </div>
-                  <div
+                  <LessonBody
+                    chapter={c}
+                    repin={repin}
                     className="lesson-body"
                     contentEditable={isEditing}
                     suppressContentEditableWarning
@@ -1455,7 +1453,6 @@ function ManualPageInner() {
                     onTouchMove={isEditing ? undefined : onTouchMove}
                     onTouchEnd={isEditing ? undefined : clearTimer}
                     onInput={isEditing ? () => syncDraft(c.id) : undefined}
-                    {...(isEditing ? {} : { dangerouslySetInnerHTML: { __html: lessonHtml(c) } })}
                   />
                 </div>
               );
