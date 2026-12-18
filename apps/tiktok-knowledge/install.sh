@@ -9,6 +9,10 @@ REPOSITORY="359073395/hy"
 BASE_RELEASE_TAG="tiktok-knowledge-base-v1"
 RUNTIME_IMAGE_DEFAULT="ghcr.io/359073395/tiktok-knowledge-runtime:1"
 DB_IMAGE="postgres:17-alpine"
+DOWNLOAD_SOURCE="github"
+GITEE_REPOSITORY="hy91/hy"
+BUNDLE_BASE="https://gitee.com/hy91/hy/releases/download"
+USE_IMAGE_BUNDLE=0
 WORK_DIR=""
 RESTORE_BACKUP=""
 RESTORE_RESUME=0
@@ -202,8 +206,8 @@ base_images_available() {
 
 release_base_url() {
     local tag="$1"
-    if [ "$DOWNLOAD_SOURCE" = gitee ]; then
-        printf '%s/%s\n' "$BUNDLE_BASE" "$tag"
+    if [ "${DOWNLOAD_SOURCE:-github}" = gitee ]; then
+        printf '%s/%s\n' "${BUNDLE_BASE:-https://gitee.com/hy91/hy/releases/download}" "$tag"
     else
         printf 'https://github.com/%s/releases/download/%s\n' "$REPOSITORY" "$tag"
     fi
