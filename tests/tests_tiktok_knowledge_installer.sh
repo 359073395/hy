@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+trap 'printf "Installer test failed at line %s\n" "$LINENO" >&2' ERR
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$ROOT/apps/tiktok-knowledge/install.sh"
 TEST_ROOT=$(mktemp -d)
@@ -512,7 +513,9 @@ curl() {
             else cp "$ROOT/apps/tiktok-knowledge/$file" "$output"
             fi ;;
         https://gitee.com/hy91/hy/releases/download/tiktok-knowledge-base-v1/*|\
-        https://gitee.com/hy91/hy/releases/download/tiktok-knowledge-v*/*)
+        https://gitee.com/hy91/hy/releases/download/tiktok-knowledge-v*/*|\
+        https://downloads.example/releases/tiktok-knowledge-base-v1/*|\
+        https://downloads.example/releases/tiktok-knowledge-v*/*)
             cp "$TEST_ROOT/bundle-origin/${url##*/}" "$output" ;;
         *) printf 'Unexpected network request: %s\n' "$url" >&2; return 1 ;;
     esac
