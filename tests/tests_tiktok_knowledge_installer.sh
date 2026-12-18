@@ -463,6 +463,7 @@ assert_equal target-token "$(env_value ADMIN_TOKEN)"
 
 # Domestic installs and updates reuse base images and fetch only the ~8 MB app tarball.
 (
+trap 'printf "Domestic subshell failed at line %s\n" "$LINENO" >&2' ERR
 source "$ROOT/apps/tiktok-knowledge/install.sh"
 unset TIKTOK_SOURCE TIKTOK_GITEE_REPOSITORY TIKTOK_BUNDLE_BASE TIKTOK_BUNDLE_DIR TIKTOK_IMAGE
 APP_DIR="$TEST_ROOT/domestic-install"
