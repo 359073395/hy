@@ -604,7 +604,6 @@ unset TIKTOK_GITEE_REPOSITORY TIKTOK_BUNDLE_BASE
 wait_healthy() { return 0; }
 
 # Local copied bundles work without any image-network calls and never persist their path.
-set -x
 TIKTOK_BUNDLE_DIR="$TEST_ROOT/bundle-origin"
 deploy >/dev/null
 if grep -q '^TIKTOK_BUNDLE_DIR=' "$APP_DIR/.env"; then exit 1; fi
@@ -639,10 +638,9 @@ for malformed in empty traversal duplicate gap reversed; do
         gap) sed 's/part-001/part-002/' "$TEST_ROOT/valid-bundle.sha256" > "$TEST_ROOT/bundle-origin/$base_stem.sha256" ;;
         reversed) tail -n 1 "$TEST_ROOT/valid-bundle.sha256" > "$TEST_ROOT/bundle-origin/$base_stem.sha256"; head -n 1 "$TEST_ROOT/valid-bundle.sha256" >> "$TEST_ROOT/bundle-origin/$base_stem.sha256" ;;
     esac
-    if load_split_image_archive tiktok-knowledge-base-v1 "$base_stem" >/dev/null; then printf 'Accepted invalid bundle: %s\n' "$malformed" >&2; exit 1; fi
+    if load_split_image_archive tiktok-knowledge-base-v1 "$base_stem" >/dev/null 2>&1; then printf 'Accepted invalid bundle: %s\n' "$malformed" >&2; exit 1; fi
 done
 cleanup
-set +x
 )
 
 # Both menus use the same route and install/domain helpers.

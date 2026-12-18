@@ -228,7 +228,8 @@ fetch_release_asset() {
 }
 
 load_split_image_archive() {
-    local tag="$1" stem="$2" manifest="$WORK_DIR/$stem.sha256" expected file actual
+    local tag="$1" stem="$2"
+    local manifest="$WORK_DIR/$stem.sha256" expected file actual
     local -a parts=()
     fetch_release_asset "$tag" "$stem.sha256" "$manifest" 120 || return 1
     python3 - "$manifest" "$stem" "$WORK_DIR/bundle-parts" <<'PY' || return 1
