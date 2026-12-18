@@ -318,8 +318,7 @@ activate_staged_app() {
     mv "$STAGED_APP_DIR" "$APP_DIR/releases/$staging_rel"
     rm -rf -- "$target_dir"
     mv "$APP_DIR/releases/$staging_rel" "$target_dir"
-    ln -sfn "releases/$RELEASE_VERSION" "$APP_DIR/.current.next"
-    mv -Tf "$APP_DIR/.current.next" "$APP_DIR/current"
+    ln -sfn "releases/$RELEASE_VERSION" "$APP_DIR/current"
 }
 
 prune_old_artifacts() {
@@ -567,8 +566,7 @@ rollback_application() {
     if [ -f "$backup/CURRENT_TARGET" ]; then
         previous_target=$(tr -d '\r\n' < "$backup/CURRENT_TARGET")
         if [ -d "$APP_DIR/$previous_target" ]; then
-            ln -sfn "$previous_target" "$APP_DIR/.current.rollback"
-            mv -Tf "$APP_DIR/.current.rollback" "$APP_DIR/current"
+            ln -sfn "$previous_target" "$APP_DIR/current"
         fi
     fi
     [ -z "$previous_image" ] || set_env_value TIKTOK_IMAGE "$previous_image"

@@ -263,7 +263,10 @@ cleanup
 MOCK_VERSION=0.2.0
 MOCK_FAIL_HEALTH=1
 ACTION=--update
-if (deploy) >/dev/null 2>&1; then exit 1; fi
+if (deploy) >"$TEST_ROOT/rollback-deploy.log" 2>&1; then exit 1; fi
+if [ "$(env_value TIKTOK_IMAGE)" != 'sha256:previous-image' ]; then
+    cat "$TEST_ROOT/rollback-deploy.log" >&2
+fi
 assert_equal "$original_token" "$(env_value ADMIN_TOKEN)"
 assert_equal 'sha256:previous-image' "$(env_value TIKTOK_IMAGE)"
 assert_equal 0.1.0 "$(cat "$APP_DIR/VERSION")"
