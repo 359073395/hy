@@ -17283,16 +17283,18 @@ EOF
 			printf '%s\n' "${TTSVPS_SOURCE:-$(tts_env_value TTSVPS_SOURCE)}" | sed '/^$/d'
 		}
 		tts_run() {
-			local action="$1" temporary ref="${HY_REF:-main}" result=0 response source repository api_url script_url
+			local action="$1" temporary ref="${HY_REF:-main}" result=0 response="" source repository api_url script_url proxy downloaded=0
 			shift
 			if [ "$action" != --install ] && [ "$action" != --update ] && [ "$action" != --admin-account ] && [ -f "$tts_dir/install.sh" ]; then
 				APP_DIR="$tts_dir" bash "$tts_dir/install.sh" "$action" "$@"
 				return $?
 			fi
 			source=$(tts_download_source)
-			source="${source:-${HY_SOURCE:-github}}"
+			source="${source:-github}"
 			repository="${TTSVPS_GITEE_REPOSITORY:-$(tts_env_value TTSVPS_GITEE_REPOSITORY)}"
 			repository="${repository:-hy91/hy}"
+			proxy="${gh_proxy:-https://}"
+			[[ "$proxy" == */ ]] || proxy="${proxy}/"
 			[[ "$repository" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*/[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || { echo "无效的 Gitee 仓库地址"; return 1; }
 			[[ "$ref" =~ ^[a-zA-Z0-9._/-]+$ ]] || { echo "无效的仓库版本"; return 1; }
 			case "$source" in
@@ -17300,27 +17302,36 @@ EOF
 				github) api_url="https://api.github.com/repos/359073395/hy/commits/$ref" ;;
 				*) echo "TTSVPS_SOURCE 仅支持 github 或 gitee"; return 1 ;;
 			esac
-			if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
-				command -v python3 >/dev/null || { echo "解析安装版本需要 python3，请先安装 python3。"; return 1; }
-				printf '正在从 %s 解析安装版本 %s...\n' "$source" "$ref"
-				response=$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 -H 'Cache-Control: no-cache' "$api_url") || { echo "无法从 $source 读取安装版本"; return 1; }
-				ref=$(printf '%s\n' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("sha", ""))') || { echo "安装版本返回格式无效"; return 1; }
-				[[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "未取得有效安装版本"; return 1; }
-			fi
-			if [ "$source" = gitee ]; then
-				script_url="https://gitee.com/$repository/raw/$ref/apps/tts-data-vps/install.sh"
-			else
-				script_url="https://raw.githubusercontent.com/359073395/hy/$ref/apps/tts-data-vps/install.sh"
+			if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]] && command -v python3 >/dev/null; then
+				printf '正在解析安装版本 %s...\n' "$ref"
+				response=$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 20 -H 'Cache-Control: no-cache' "$api_url" 2>/dev/null || true)
+				if [ -n "$response" ]; then
+					local resolved_ref
+					resolved_ref=$(printf '%s\n' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("sha", ""))' 2>/dev/null || true)
+					if [[ "$resolved_ref" =~ ^[0-9a-f]{40}$ ]]; then ref="$resolved_ref"; fi
+				fi
 			fi
 			temporary=$(mktemp -d) || return 1
-			printf '正在从 %s 下载安装器（版本 %s）...\n' "$source" "$ref"
-			if curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 "$script_url" -o "$temporary/install.sh" && \
-				[ "$(head -n 1 "$temporary/install.sh")" = '#!/usr/bin/env bash' ] && \
+			printf '正在下载安装器（版本 %s）...\n' "$ref"
+			if [ "$source" = gitee ]; then
+				script_url="https://gitee.com/$repository/raw/$ref/apps/tts-data-vps/install.sh"
+				curl -fsSL --retry 2 --connect-timeout 10 --max-time 45 "$script_url" -o "$temporary/install.sh" 2>/dev/null && downloaded=1 || downloaded=0
+			fi
+			if [ "$downloaded" -eq 0 ] && [ "$proxy" != "https://" ]; then
+				script_url="${proxy}raw.githubusercontent.com/359073395/hy/$ref/apps/tts-data-vps/install.sh?ts=$(date +%s)"
+				curl -fsSL --retry 3 --connect-timeout 12 --max-time 60 "$script_url" -o "$temporary/install.sh" 2>/dev/null && downloaded=1 || downloaded=0
+			fi
+			if [ "$downloaded" -eq 0 ]; then
+				script_url="https://raw.githubusercontent.com/359073395/hy/$ref/apps/tts-data-vps/install.sh?ts=$(date +%s)"
+				curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 "$script_url" -o "$temporary/install.sh" && downloaded=1 || downloaded=0
+			fi
+			if [ "$downloaded" -eq 1 ] && \
+				[ "$(head -n 1 "$temporary/install.sh" | tr -d '\r')" = '#!/usr/bin/env bash' ] && \
 				bash -n "$temporary/install.sh"; then
-				APP_DIR="$tts_dir" APP_PORT="$tts_port" TTSVPS_SOURCE="$source" TTSVPS_GITEE_REPOSITORY="$repository" \
+				APP_DIR="$tts_dir" APP_PORT="$tts_port" TTSVPS_SOURCE="$source" TTSVPS_GITEE_REPOSITORY="$repository" GH_PROXY="$proxy" \
 					bash "$temporary/install.sh" "$action" "$@" --ref "$ref" || result=$?
 			else
-				echo "从 $source 下载安装脚本失败"
+				echo "下载安装脚本失败（请检查服务器网络后重试）"
 				result=1
 			fi
 			rm -f -- "$temporary/install.sh"
@@ -17432,6 +17443,42 @@ EOF
 			echo "域名绑定未完成，请检查解析、证书和上方日志"
 			return 1
 		}
+		tts_change_domain() {
+			[ -f "$tts_dir/.env" ] || { echo "请先安装应用"; return 1; }
+			local file existing_domains=() old_domain="" old_conf new_domain
+			for file in /home/web/conf.d/*.conf; do
+				tts_domain_matches "$file" && existing_domains+=("$(basename "$file" .conf)")
+			done
+			if [ "${#existing_domains[@]}" -eq 0 ]; then
+				echo "当前尚未绑定任何域名，将直接为您添加新域名："
+				tts_add_domain
+				return $?
+			elif [ "${#existing_domains[@]}" -eq 1 ]; then
+				old_domain="${existing_domains[0]}"
+				echo "当前绑定域名: https://$old_domain/"
+			else
+				echo "当前绑定域名列表:"
+				printf '  - %s\n' "${existing_domains[@]}"
+				read -e -p "请输入要被替换的旧域名（回车取消）: " old_domain
+				[ -n "$old_domain" ] || return 0
+				tts_domain_valid "$old_domain" || { echo "旧域名格式无效"; return 1; }
+				tts_domain_matches "/home/web/conf.d/$old_domain.conf" || { echo "该域名未绑定到此系统"; return 1; }
+			fi
+			echo "==> 请按提示输入【新的域名】（新域名生效后才会移除旧域名 $old_domain）："
+			tts_add_domain || return 1
+			new_domain=$(tts_env_value SITE_URL)
+			new_domain="${new_domain#https://}"
+			new_domain="${new_domain#http://}"
+			new_domain="${new_domain%%/*}"
+			if [ -n "$old_domain" ] && [ "$old_domain" != "$new_domain" ]; then
+				old_conf="/home/web/conf.d/$old_domain.conf"
+				if [ -f "$old_conf" ] && tts_domain_matches "$old_conf"; then
+					rm -f -- "$old_conf"
+					tts_reload_nginx || true
+					echo "✅ 已更换域名：$old_domain -> $new_domain"
+				fi
+			fi
+		}
 		tts_remove_domain() {
 			local file selected_domain selected_conf previous_conf replacement=""
 			echo "当前 TTS DATA 运营中心绑定域名:"
@@ -17497,10 +17544,10 @@ EOF
 			echo "1. 安装              2. 更新            3. 卸载"
 			echo "4. 设置/重置超级管理员账号密码"
 			echo "------------------------"
-			echo "5. 添加域名访问      6. 删除域名访问"
-			echo "7. 查看连接命令与重置密钥"
-			echo "8. 切换新设备审批    9. 立即热备份数据"
-			echo "10. 查看服务状态     11. 查看运行日志"
+			echo "5. 添加域名访问      6. 更换域名访问      7. 删除域名访问"
+			echo "8. 查看连接命令与重置密钥"
+			echo "9. 切换新设备审批    10. 立即热备份数据"
+			echo "11. 查看服务状态     12. 查看运行日志"
 			echo "------------------------"
 			echo "0. 返回上一级选单"
 			echo "------------------------"
@@ -17526,8 +17573,9 @@ EOF
 					;;
 				4) tts_run --admin-account ;;
 				5) tts_add_domain ;;
-				6) tts_remove_domain ;;
-				7)
+				6) tts_change_domain ;;
+				7) tts_remove_domain ;;
+				8)
 					local cur_url cur_sec rc
 					cur_url="${tts_origin:-https://你的域名}"
 					cur_sec="$(tts_env_value TTS_VPS_SECRET)"
@@ -17538,10 +17586,10 @@ EOF
 					read -e -p "是否立即更换/重置共享接入密钥？(y/N): " rc
 					[[ "$rc" =~ ^[Yy]$ ]] && tts_run --rotate-secret
 					;;
-				8) tts_run --toggle-auto-approve ;;
-				9) tts_run --backup ;;
-				10) tts_run --status ;;
-				11) tts_run --logs ;;
+				9) tts_run --toggle-auto-approve ;;
+				10) tts_run --backup ;;
+				11) tts_run --status ;;
+				12) tts_run --logs ;;
 				0) break ;;
 				*) echo "无效选项" ;;
 			esac

@@ -120,12 +120,32 @@ prompt_admin_credentials() {
     set_env_value "TTS_VPS_ADMIN_PASS" "$cur_pass"
 }
 
-fetch_app_bundle() {
-    local source repository bundle_url compose_url ver_url local_dir
+download_with_proxy() {
+    local rel_path="$1" out_path="$2" max_t="${3:-60}"
+    local source repository proxy raw_url proxy_url gitee_url
     source="${TTSVPS_SOURCE:-$(env_value TTSVPS_SOURCE)}"
-    source="${source:-${HY_SOURCE:-github}}"
+    source="${source:-github}"
     repository="${TTSVPS_GITEE_REPOSITORY:-$(env_value TTSVPS_GITEE_REPOSITORY)}"
     repository="${repository:-hy91/hy}"
+    proxy="${GH_PROXY:-https://}"
+    [[ "$proxy" == */ ]] || proxy="${proxy}/"
+    raw_url="https://raw.githubusercontent.com/$REPOSITORY/$HY_REF/$rel_path"
+    proxy_url="${proxy}raw.githubusercontent.com/$REPOSITORY/$HY_REF/$rel_path"
+
+    if [ "$source" = gitee ]; then
+        gitee_url="https://gitee.com/$repository/raw/$HY_REF/$rel_path"
+        if curl -fsSL --retry 2 --connect-timeout 10 --max-time "$max_t" "$gitee_url" -o "$out_path"; then
+            return 0
+        fi
+    fi
+    if [ "$proxy" != "https://" ] && curl -fsSL --retry 3 --connect-timeout 12 --max-time "$max_t" "$proxy_url" -o "$out_path"; then
+        return 0
+    fi
+    curl -fsSL --retry 3 --connect-timeout 15 --max-time "$max_t" "$raw_url" -o "$out_path"
+}
+
+fetch_app_bundle() {
+    local local_dir
     local_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
     WORK_DIR=$(mktemp -d)
@@ -139,19 +159,9 @@ fetch_app_bundle() {
         return 0
     fi
 
-    if [ "$source" = gitee ]; then
-        compose_url="https://gitee.com/$repository/raw/$HY_REF/apps/tts-data-vps/compose.yaml"
-        bundle_url="https://gitee.com/$repository/raw/$HY_REF/apps/tts-data-vps/tts-data-vps.tar.gz"
-        ver_url="https://gitee.com/$repository/raw/$HY_REF/apps/tts-data-vps/VERSION"
-    else
-        compose_url="https://raw.githubusercontent.com/$REPOSITORY/$HY_REF/apps/tts-data-vps/compose.yaml"
-        bundle_url="https://raw.githubusercontent.com/$REPOSITORY/$HY_REF/apps/tts-data-vps/tts-data-vps.tar.gz"
-        ver_url="https://raw.githubusercontent.com/$REPOSITORY/$HY_REF/apps/tts-data-vps/VERSION"
-    fi
-
-    curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 "$compose_url" -o "$WORK_DIR/compose.yaml" || die "下载 compose.yaml 失败: $compose_url"
-    curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 "$bundle_url" -o "$WORK_DIR/app.tar.gz" || die "下载服务端包失败: $bundle_url"
-    curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 "$ver_url" -o "$WORK_DIR/VERSION" || printf '%s\n' "0.9.5" > "$WORK_DIR/VERSION"
+    download_with_proxy "apps/tts-data-vps/compose.yaml" "$WORK_DIR/compose.yaml" 60 || die "下载 compose.yaml 失败"
+    download_with_proxy "apps/tts-data-vps/tts-data-vps.tar.gz" "$WORK_DIR/app.tar.gz" 180 || die "下载服务端包失败"
+    download_with_proxy "apps/tts-data-vps/VERSION" "$WORK_DIR/VERSION" 30 || printf '%s\n' "0.9.5" > "$WORK_DIR/VERSION"
 
     cp -f "$WORK_DIR/compose.yaml" "$APP_DIR/compose.yaml"
     cp -f "$WORK_DIR/VERSION" "$APP_DIR/VERSION"
