@@ -13100,6 +13100,7 @@ while true; do
 	  echo -e "${gl_kjlan}123. ${color123}TikTok知识系统 ${gl_huang}★${gl_bai}"
 	  echo -e "${gl_kjlan}124. ${color124}跑量众创跨境VPN系统 ${gl_huang}★${gl_bai}"
 	  echo -e "${gl_kjlan}125. ${color125}Tikivo 经营仪表盘 ${gl_huang}★${gl_bai}"
+	  echo -e "${gl_kjlan}126. ${color126}TTS DATA 运营中心 ${gl_huang}★${gl_bai}"
 	  echo -e "${gl_kjlan}-------------------------"
 	  echo -e "${gl_kjlan}第三方应用列表"
   	  echo -e "${gl_kjlan}想要让你的应用出现在这里？查看开发者指南: ${gl_huang}https://dev.kejilion.sh/${gl_bai}"
@@ -17264,6 +17265,283 @@ EOF
 					else echo "请先安装应用"; fi ;;
 				7) docker inspect -f '容器 {{.State.Status}} · 健康 {{.State.Health.Status}}' tikivo-dashboard ;;
 				8) docker logs --tail 80 tikivo-dashboard ;;
+				0) break ;;
+				*) echo "无效选项" ;;
+			esac
+			break_end
+		done
+		  ;;
+	  126|tts-data|tts-data-vps)
+		local app_id="126"
+		local tts_dir="/opt/tts-data-vps"
+		local tts_port=8767
+		tts_env_value() {
+			[ -f "$tts_dir/.env" ] || return 0
+			sed -n "s/^${1}=//p" "$tts_dir/.env" | tail -n 1
+		}
+		tts_download_source() {
+			printf '%s\n' "${TTSVPS_SOURCE:-$(tts_env_value TTSVPS_SOURCE)}" | sed '/^$/d'
+		}
+		tts_run() {
+			local action="$1" temporary ref="${HY_REF:-main}" result=0 response source repository api_url script_url
+			shift
+			if [ "$action" != --install ] && [ "$action" != --update ] && [ "$action" != --admin-account ] && [ -f "$tts_dir/install.sh" ]; then
+				APP_DIR="$tts_dir" bash "$tts_dir/install.sh" "$action" "$@"
+				return $?
+			fi
+			source=$(tts_download_source)
+			source="${source:-${HY_SOURCE:-github}}"
+			repository="${TTSVPS_GITEE_REPOSITORY:-$(tts_env_value TTSVPS_GITEE_REPOSITORY)}"
+			repository="${repository:-hy91/hy}"
+			[[ "$repository" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*/[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || { echo "无效的 Gitee 仓库地址"; return 1; }
+			[[ "$ref" =~ ^[a-zA-Z0-9._/-]+$ ]] || { echo "无效的仓库版本"; return 1; }
+			case "$source" in
+				gitee) api_url="https://gitee.com/api/v5/repos/$repository/commits/$ref" ;;
+				github) api_url="https://api.github.com/repos/359073395/hy/commits/$ref" ;;
+				*) echo "TTSVPS_SOURCE 仅支持 github 或 gitee"; return 1 ;;
+			esac
+			if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+				command -v python3 >/dev/null || { echo "解析安装版本需要 python3，请先安装 python3。"; return 1; }
+				printf '正在从 %s 解析安装版本 %s...\n' "$source" "$ref"
+				response=$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 -H 'Cache-Control: no-cache' "$api_url") || { echo "无法从 $source 读取安装版本"; return 1; }
+				ref=$(printf '%s\n' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("sha", ""))') || { echo "安装版本返回格式无效"; return 1; }
+				[[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "未取得有效安装版本"; return 1; }
+			fi
+			if [ "$source" = gitee ]; then
+				script_url="https://gitee.com/$repository/raw/$ref/apps/tts-data-vps/install.sh"
+			else
+				script_url="https://raw.githubusercontent.com/359073395/hy/$ref/apps/tts-data-vps/install.sh"
+			fi
+			temporary=$(mktemp -d) || return 1
+			printf '正在从 %s 下载安装器（版本 %s）...\n' "$source" "$ref"
+			if curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 "$script_url" -o "$temporary/install.sh" && \
+				[ "$(head -n 1 "$temporary/install.sh")" = '#!/usr/bin/env bash' ] && \
+				bash -n "$temporary/install.sh"; then
+				APP_DIR="$tts_dir" APP_PORT="$tts_port" TTSVPS_SOURCE="$source" TTSVPS_GITEE_REPOSITORY="$repository" \
+					bash "$temporary/install.sh" "$action" "$@" --ref "$ref" || result=$?
+			else
+				echo "从 $source 下载安装脚本失败"
+				result=1
+			fi
+			rm -f -- "$temporary/install.sh"
+			rmdir -- "$temporary" 2>/dev/null || true
+			return "$result"
+		}
+		tts_domain_valid() {
+			[[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$ ]] && [ "${#1}" -le 253 ]
+		}
+		tts_domain_matches() {
+			[ -f "$1" ] && grep -Eq "(server[[:space:]]+|proxy_pass[[:space:]]+http://)127\\.0\\.0\\.1:${tts_port}[[:space:]]*;" "$1"
+		}
+		tts_write_proxy() {
+			local selected_conf="$1" selected_domain="$2" listen6_80="" listen6_443=""
+			if grep -q '[[:space:]]\[::\]:' /home/web/conf.d/*.conf 2>/dev/null || [ -s /proc/net/if_inet6 ]; then
+				listen6_80="    listen [::]:80;"$'\n'
+				listen6_443="    listen [::]:443 ssl;"$'\n'
+			fi
+			cat > "$selected_conf" <<EOF
+# Harvey app 126 - TTS DATA 运营中心
+server {
+    listen 80;
+${listen6_80}    server_name $selected_domain;
+    return 301 https://\$host\$request_uri;
+}
+server {
+    listen 443 ssl;
+${listen6_443}    server_name $selected_domain;
+    ssl_certificate /etc/nginx/certs/${selected_domain}_cert.pem;
+    ssl_certificate_key /etc/nginx/certs/${selected_domain}_key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_max_body_size 300m;
+    location / {
+        proxy_pass http://127.0.0.1:$tts_port;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Connection "";
+        proxy_cache off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+}
+EOF
+		}
+		tts_reload_nginx() {
+			local i
+			docker start nginx >/dev/null 2>&1 || true
+			for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+				if docker exec nginx sh -c 'test -s /var/run/nginx.pid && kill -0 "$(cat /var/run/nginx.pid)" 2>/dev/null' >/dev/null 2>&1; then
+					break
+				fi
+				sleep 0.5
+			done
+			if ! docker exec nginx nginx -t; then
+				echo "❌ Nginx 配置语法测试未通过，请查看上方报错"
+				return 1
+			fi
+			if docker exec nginx nginx -s reload; then
+				return 0
+			fi
+			echo "⚠️ Nginx reload 未就绪，正在尝试重启 Nginx 容器..."
+			if docker restart nginx && sleep 2 && docker exec nginx sh -c 'test -s /var/run/nginx.pid && kill -0 "$(cat /var/run/nginx.pid)" 2>/dev/null'; then
+				return 0
+			fi
+			echo "❌ Nginx 启动或重载失败，最近日志："
+			docker logs --tail 25 nginx 2>&1 || true
+			return 1
+		}
+		tts_add_domain() {
+			[ -f "$tts_dir/.env" ] || { echo "请先安装应用"; return 1; }
+			add_yuming
+			local selected_domain="$yuming" selected_conf old_conf="" temporary_conf
+			tts_domain_valid "$selected_domain" || { echo "请输入有效域名，例如 tts.company.com"; return 1; }
+			selected_conf="/home/web/conf.d/$selected_domain.conf"
+			if [ -f "$selected_conf" ]; then
+				tts_domain_matches "$selected_conf" || { echo "此域名已用于其他站点，请选择新域名"; return 1; }
+				old_conf=$(mktemp) || return 1
+				cp "$selected_conf" "$old_conf"
+			fi
+			nginx_install_status
+			local yuming="$selected_domain"
+			install_ssltls
+			if [ ! -s "/home/web/certs/${selected_domain}_cert.pem" ] || [ ! -s "/home/web/certs/${selected_domain}_key.pem" ]; then
+				[ -z "$old_conf" ] || rm -f -- "$old_conf"
+				echo "证书申请失败，请检查域名解析与 80/443 端口后重试"
+				return 1
+			fi
+			temporary_conf=$(mktemp /home/web/conf.d/.ttsvps.XXXXXX) || return 1
+			if tts_write_proxy "$temporary_conf" "$selected_domain" && mv -f "$temporary_conf" "$selected_conf"; then
+				if tts_reload_nginx && tts_run --set-domain "https://$selected_domain"; then
+					[ -z "$old_conf" ] || rm -f -- "$old_conf"
+					echo "✅ TTS DATA 中央看板与管理台: https://$selected_domain/"
+					echo "📦 Windows 客户端一键打包命令："
+					echo "   powershell -ExecutionPolicy Bypass -File build.ps1 -VpsUrl \"https://$selected_domain\" -VpsSecret \"$(tts_env_value TTS_VPS_SECRET)\""
+					return 0
+				fi
+			fi
+			rm -f -- "$temporary_conf"
+			if [ -n "$old_conf" ]; then
+				cp "$old_conf" "$selected_conf"
+				rm -f -- "$old_conf"
+			else
+				rm -f -- "$selected_conf"
+			fi
+			tts_reload_nginx || true
+			echo "域名绑定未完成，请检查解析、证书和上方日志"
+			return 1
+		}
+		tts_remove_domain() {
+			local file selected_domain selected_conf previous_conf replacement=""
+			echo "当前 TTS DATA 运营中心绑定域名:"
+			for file in /home/web/conf.d/*.conf; do
+				tts_domain_matches "$file" && basename "$file" .conf
+			done
+			read -e -p "请输入要删除的域名（回车取消）: " selected_domain
+			[ -n "$selected_domain" ] || return 0
+			tts_domain_valid "$selected_domain" || { echo "域名格式无效"; return 1; }
+			selected_conf="/home/web/conf.d/$selected_domain.conf"
+			tts_domain_matches "$selected_conf" || { echo "该域名未绑定到此系统"; return 1; }
+			previous_conf=$(mktemp) || return 1
+			cp "$selected_conf" "$previous_conf"
+			rm -f -- "$selected_conf"
+			if ! tts_reload_nginx; then
+				cp "$previous_conf" "$selected_conf"
+				rm -f -- "$previous_conf"
+				return 1
+			fi
+			if [ "$(tts_env_value SITE_URL)" = "https://$selected_domain" ]; then
+				for file in /home/web/conf.d/*.conf; do
+					if tts_domain_matches "$file"; then replacement="https://$(basename "$file" .conf)"; break; fi
+				done
+				if [ -n "$replacement" ]; then
+					tts_run --set-domain "$replacement"
+				else
+					tts_run --clear-domain
+				fi
+			fi
+			rm -f -- "$previous_conf"
+			echo "已移除域名入口并保留最新有效主域名"
+		}
+		while true; do
+			clear
+			local check_status="${gl_hui}未安装${gl_bai}" tts_running="" tts_origin="" tts_secret="" tts_stats=""
+			if [ -f "$tts_dir/.env" ]; then tts_port=$(tts_env_value APP_PORT); tts_port=${tts_port:-8767}; fi
+			tts_running=$(docker inspect --format '{{.State.Running}}' tts-data-vps 2>/dev/null || true)
+			if [ "$tts_running" = true ]; then
+				check_status="${gl_lv}运行中${gl_bai}"
+			elif [ -f "$tts_dir/compose.yaml" ]; then
+				check_status="${gl_huang}已安装未运行${gl_bai}"
+			fi
+			echo -e "TTS DATA 运营中心 $check_status"
+			echo "零飞书全量中心：大盘与24h心跳、违规品牌词互通、账号设备审批、安装包发布与自主导入，默认端口: $tts_port"
+			if [ -f "$tts_dir/.env" ]; then
+				ip_address
+				tts_origin=$(tts_env_value SITE_URL)
+				tts_secret=$(tts_env_value TTS_VPS_SECRET)
+				[ -z "$ipv4_address" ] || echo "内网/IP访问: http://$ipv4_address:$tts_port/"
+				local d_file
+				for d_file in /home/web/conf.d/*.conf; do
+					tts_domain_matches "$d_file" && echo "已绑定域名: https://$(basename "$d_file" .conf)/"
+				done
+				[ -z "$tts_secret" ] || echo "共享接入密钥: $tts_secret"
+				if [ "$tts_running" = true ]; then
+					if tts_stats=$(docker exec tts-data-vps python3 -B -m server.cli --data-dir /data stats 2>/dev/null); then
+						printf '%s' "$tts_stats" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(f"超管: {d.get(\"admins\",[])} · 店铺: {d.get(\"shops_total\",0)} · 设备: {d.get(\"devices_approved\",0)}/{d.get(\"devices_total\",0)} · 自动审批: {\"开\" if d.get(\"auto_approve_devices\") else \"关\"}")'
+					fi
+				fi
+			fi
+			echo ""
+			echo "------------------------"
+			echo "1. 安装              2. 更新            3. 卸载"
+			echo "4. 设置/重置超级管理员账号密码"
+			echo "------------------------"
+			echo "5. 添加域名访问      6. 删除域名访问"
+			echo "7. 查看连接命令与重置密钥"
+			echo "8. 切换新设备审批    9. 立即热备份数据"
+			echo "10. 查看服务状态     11. 查看运行日志"
+			echo "------------------------"
+			echo "0. 返回上一级选单"
+			echo "------------------------"
+			read -e -p "请输入你的选择: " sub_choice
+			case "$sub_choice" in
+				1)
+					install curl openssl python3 tar
+					install_docker
+					if [ ! -f "$tts_dir/.env" ]; then
+						check_port_conflict "$tts_port" || { echo "安装取消"; break_end; continue; }
+					fi
+					if tts_run --install; then open_port "$tts_port"; add_app_id; fi
+					;;
+				2)
+					if tts_run --update; then add_app_id; fi
+					;;
+				3)
+					read -e -p "卸载应用容器并保留全部业务与绑定数据？(y/N): " confirm
+					if [[ "$confirm" =~ ^[Yy]$ ]] && tts_run --uninstall; then
+						close_port "$tts_port"
+						[ ! -f /home/docker/appno.txt ] || sed -i '/^126$/d' /home/docker/appno.txt
+					fi
+					;;
+				4) tts_run --admin-account ;;
+				5) tts_add_domain ;;
+				6) tts_remove_domain ;;
+				7)
+					local cur_url cur_sec rc
+					cur_url="${tts_origin:-https://你的域名}"
+					cur_sec="$(tts_env_value TTS_VPS_SECRET)"
+					echo "当前地址: $cur_url"
+					echo "当前密钥: $cur_sec"
+					echo "Windows 一键打包客户端命令："
+					echo "  powershell -ExecutionPolicy Bypass -File build.ps1 -VpsUrl \"$cur_url\" -VpsSecret \"$cur_sec\""
+					read -e -p "是否立即更换/重置共享接入密钥？(y/N): " rc
+					[[ "$rc" =~ ^[Yy]$ ]] && tts_run --rotate-secret
+					;;
+				8) tts_run --toggle-auto-approve ;;
+				9) tts_run --backup ;;
+				10) tts_run --status ;;
+				11) tts_run --logs ;;
 				0) break ;;
 				*) echo "无效选项" ;;
 			esac
