@@ -174,11 +174,16 @@ fetch_app_bundle() {
 }
 
 sync_admin_into_container() {
+    local if_empty="${1:-}"
     local user pwd
     user="$(env_value TTS_VPS_ADMIN_USER)"
     pwd="$(env_value TTS_VPS_ADMIN_PASS)"
     [ -n "$pwd" ] || return 0
-    compose exec -T app python3 -B -m server.cli --data-dir /data set-admin --username "${user:-LHW}" --password "$pwd" >/dev/null
+    if [ "$if_empty" = "--if-empty" ]; then
+        compose exec -T app python3 -B -m server.cli --data-dir /data set-admin --if-empty --username "${user:-LHW}" --password "$pwd" >/dev/null
+    else
+        compose exec -T app python3 -B -m server.cli --data-dir /data set-admin --username "${user:-LHW}" --password "$pwd" >/dev/null
+    fi
 }
 
 wait_healthy() {
@@ -216,7 +221,7 @@ deploy() {
     compose build --pull
     compose up -d --remove-orphans
     wait_healthy || die "服务启动超时，请检查: docker logs tts-data-vps"
-    sync_admin_into_container
+    sync_admin_into_container "--if-empty"
 
     docker image prune -f >/dev/null 2>&1 || true
 
