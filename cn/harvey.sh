@@ -17509,7 +17509,7 @@ EOF
 		}
 		while true; do
 			clear
-			local check_status="${gl_hui}未安装${gl_bai}" tts_running="" tts_origin="" tts_secret="" tts_stats=""
+			local check_status="${gl_hui}未安装${gl_bai}" tts_running="" tts_origin="" tts_secret=""
 			if [ -f "$tts_dir/.env" ]; then tts_port=$(tts_env_value APP_PORT); tts_port=${tts_port:-8767}; fi
 			tts_running=$(docker inspect --format '{{.State.Running}}' tts-data-vps 2>/dev/null || true)
 			if [ "$tts_running" = true ]; then
@@ -17529,11 +17529,6 @@ EOF
 					tts_domain_matches "$d_file" && echo "已绑定域名: https://$(basename "$d_file" .conf)/"
 				done
 				[ -z "$tts_secret" ] || echo "共享接入密钥: $tts_secret"
-				if [ "$tts_running" = true ]; then
-					if tts_stats=$(docker exec tts-data-vps python3 -B -m server.cli --data-dir /data stats 2>/dev/null); then
-						printf '%s' "$tts_stats" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(f"超管: {d.get(\"admins\",[])} · 店铺: {d.get(\"shops_total\",0)} · 设备: {d.get(\"devices_approved\",0)}/{d.get(\"devices_total\",0)} · 自动审批: {\"开\" if d.get(\"auto_approve_devices\") else \"关\"}")'
-					fi
-				fi
 			fi
 			echo ""
 			echo "------------------------"
