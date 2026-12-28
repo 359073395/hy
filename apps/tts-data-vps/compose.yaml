@@ -3,7 +3,7 @@ services:
     build:
       context: ./app_src
       dockerfile: Dockerfile
-    image: tts-data-vps:${APP_VERSION:-0.9.5}
+    image: tts-data-vps:${APP_VERSION:-0.9.9}
     container_name: tts-data-vps
     restart: unless-stopped
     ports:
