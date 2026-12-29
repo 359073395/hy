@@ -161,7 +161,7 @@ fetch_app_bundle() {
 
     download_with_proxy "apps/tts-data-vps/compose.yaml" "$WORK_DIR/compose.yaml" 60 || die "下载 compose.yaml 失败"
     download_with_proxy "apps/tts-data-vps/tts-data-vps.tar.gz" "$WORK_DIR/app.tar.gz" 180 || die "下载服务端包失败"
-    download_with_proxy "apps/tts-data-vps/VERSION" "$WORK_DIR/VERSION" 30 || printf '%s\n' "0.9.9" > "$WORK_DIR/VERSION"
+    download_with_proxy "apps/tts-data-vps/VERSION" "$WORK_DIR/VERSION" 30 || printf '%s\n' "1.0.0" > "$WORK_DIR/VERSION"
 
     cp -f "$WORK_DIR/compose.yaml" "$APP_DIR/compose.yaml"
     cp -f "$WORK_DIR/VERSION" "$APP_DIR/VERSION"
@@ -214,7 +214,7 @@ deploy() {
     fetch_app_bundle
 
     local ver
-    ver="$(head -n 1 "$APP_DIR/VERSION" 2>/dev/null || echo '0.9.9')"
+    ver="$(head -n 1 "$APP_DIR/VERSION" 2>/dev/null || echo '1.0.0')"
     set_env_value "APP_VERSION" "$ver"
 
     echo "==> 正在构建并启动 TTS DATA 运营中心容器..."
