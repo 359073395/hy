@@ -289,6 +289,57 @@ PY
     echo "已核验数据库快照并保留原配置和程序：$SNAPSHOT"
 }
 
+prepare_rollback() {
+    local old_id="$1" tag="tts-data-vps:${SNAPSHOT##*/}" context="$WORK_DIR/rollback-src"
+    local probe smoke expected actual dir
+    # An active container may outlive its local image. Never use the on-disk
+    # app_src as proof of what is running, or commit runtime secrets to an image.
+    probe='import hashlib, json, pathlib
+files = {}
+for name in ("server", "web", "tools"):
+    root = pathlib.Path(name)
+    if not root.is_dir() or root.is_symlink():
+        raise SystemExit("Missing application directory: " + name)
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise SystemExit("Unexpected application symlink")
+        if path.is_file() and "__pycache__" not in path.parts:
+            files[path.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+for required in ("server/app.py", "server/db.py", "web/index.html"):
+    if required not in files:
+        raise SystemExit("Missing file: " + required)
+print(hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest())'
+    expected=$(docker exec tts-data-vps python3 -c "$probe") ||
+        die "无法核验原容器程序，尚未切换。"
+    [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || die "原容器程序指纹无效，尚未切换。"
+    if ! docker image tag "$old_id" "$tag" 2>"$SNAPSHOT/image-tag.log"; then
+        echo "==> 无法直接保留旧镜像，正在从运行中的容器重建回滚镜像..."
+        mkdir "$context"
+        cp "$WORK_DIR/app_src/Dockerfile" "$context/Dockerfile"
+        for dir in server web tools; do
+            docker cp "tts-data-vps:/app/$dir" "$context/$dir" ||
+                die "无法提取原程序 $dir，尚未切换。"
+        done
+        docker build --tag "$tag" "$context" || die "回滚镜像重建失败，尚未切换。"
+    fi
+    smoke='import secrets, tempfile, threading, urllib.request
+from server.app import VpsServer
+with tempfile.TemporaryDirectory() as tmp, VpsServer(pathlib.Path(tmp), secrets.token_hex(24), host="127.0.0.1", port=0) as srv:
+    threading.Thread(target=srv.handle_request, daemon=True).start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"http://127.0.0.1:{srv.server_port}/healthz", timeout=5) as response:
+        if json.load(response).get("ok") is not True:
+            raise SystemExit("Rollback service is unhealthy")'
+    actual=$(docker run --rm --pull=never --network none --entrypoint python3 "$tag" -B -c "$probe"$'\n'"$smoke") ||
+        die "回滚镜像试运行失败，尚未切换。"
+    [ "$actual" = "$expected" ] || die "回滚镜像与原容器程序不一致，尚未切换。"
+    printf '%s\n' "$old_id" > "$SNAPSHOT/original-image-id"
+    docker image inspect --format '{{.Id}}' "$tag" > "$SNAPSHOT/image-id"
+    printf '%s\n' "$expected" > "$SNAPSHOT/app.sha256"
+    printf 'services:\n  app:\n    image: %s\n' "$tag" > "$SNAPSHOT/rollback.yaml"
+    echo "已核验回滚镜像与原容器程序一致：$tag"
+}
+
 restore_program() {
     local name
     mkdir "$SNAPSHOT/failed" || return 1
@@ -359,9 +410,7 @@ deploy() {
     if [ "$is_update" -eq 1 ]; then
         snapshot_current
         if [ -n "$old_image" ]; then
-            docker image tag "$old_image" "tts-data-vps:${SNAPSHOT##*/}"
-            printf '%s\n' "$old_image" > "$SNAPSHOT/image-id"
-            printf 'services:\n  app:\n    image: tts-data-vps:%s\n' "${SNAPSHOT##*/}" > "$SNAPSHOT/rollback.yaml"
+            prepare_rollback "$old_image"
         fi
         RESTORE_ON_EXIT=1
     fi
