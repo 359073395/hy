@@ -9,6 +9,13 @@ APP_PORT="${APP_PORT:-8767}"
 HY_REF="${HY_REF:-main}"
 REPOSITORY="359073395/hy"
 WORK_DIR=""
+SNAPSHOT=""
+RESTORE_ON_EXIT=0
+RECREATE_OLD=0
+RELEASE_VERSION='1.0.8'
+RELEASE_BUILD='2026123004'
+PACKAGE_SHA256='b90d7575d318bfff0d231862f1df700fb14c99d0f8f647f5363f4b730dc740f8'
+COMPOSE_SHA256='06e2729036afe279e1eaa25697f93c4ca42d6a179d74bf862669e42e1f88741e'
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
@@ -20,12 +27,29 @@ env_value() {
 set_env_value() {
     local key="$1" value="$2" temporary
     temporary=$(mktemp "$APP_DIR/.env.XXXXXX")
-    awk -v key="$key" -v value="$value" '
-        BEGIN { found = 0 }
-        index($0, key "=") == 1 { if (!found) print key "=" value; found = 1; next }
-        { print }
-        END { if (!found) print key "=" value }
-    ' "$APP_DIR/.env" > "$temporary"
+    ENV_KEY="$key" ENV_VAL="$value" python3 - "$APP_DIR/.env" "$temporary" <<'PY'
+import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+key, val = os.environ["ENV_KEY"], os.environ["ENV_VAL"]
+lines = []
+if os.path.exists(src):
+    with open(src, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+out, found = [], False
+for ln in lines:
+    if ln.startswith(key + "="):
+        if not found:
+            out.append(f"{key}={val}\n")
+            found = True
+    else:
+        out.append(ln)
+if not found:
+    if out and not out[-1].endswith("\n"):
+        out[-1] += "\n"
+    out.append(f"{key}={val}\n")
+with open(dst, "w", encoding="utf-8", newline="\n") as f:
+    f.writelines(out)
+PY
     chmod 600 "$temporary"
     mv -f "$temporary" "$APP_DIR/.env"
 }
@@ -40,9 +64,17 @@ validate_origin() {
 }
 
 cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [ "$RESTORE_ON_EXIT" = 1 ]; then
+        echo "❌ 未通过升级验收，正在恢复原程序与配置。备份：$SNAPSHOT" >&2
+        restore_program || echo "⚠️ 恢复未完成，请检查容器及备份。数据库未进行回写。" >&2
+        rc=1
+    fi
     if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
         rm -rf -- "$WORK_DIR"
     fi
+    exit "$rc"
 }
 
 require_runtime() {
@@ -52,8 +84,10 @@ require_runtime() {
     done
     docker compose version >/dev/null || die "需要 Docker Compose v2。"
     docker info >/dev/null 2>&1 || die "Docker 服务未运行。"
-    mkdir -p "$APP_DIR" "$APP_DIR/data" "$APP_DIR/backups"
+    [[ "$APP_DIR" = /* && "$APP_DIR" != / ]] || die "无效的安装目录。"
+    mkdir -p "$APP_DIR"
     APP_DIR=$(cd "$APP_DIR" && pwd -P)
+    [ "$APP_DIR" != / ] || die "无效的安装目录。"
     trap cleanup EXIT
 }
 
@@ -61,6 +95,7 @@ prompt_initial_secret() {
     local cur_sec input_sec
     cur_sec="${TTS_VPS_SECRET:-$(env_value TTS_VPS_SECRET)}"
     if [ -n "$cur_sec" ]; then
+        set_env_value "TTS_VPS_SECRET" "$cur_sec"
         return 0
     fi
     cur_sec="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9_-' | head -c 36)"
@@ -83,6 +118,8 @@ prompt_admin_credentials() {
     cur_pass="${TTS_VPS_ADMIN_PASS:-$(env_value TTS_VPS_ADMIN_PASS)}"
 
     if [ "$force_prompt" = "0" ] && [ -n "$cur_pass" ]; then
+        set_env_value "TTS_VPS_ADMIN_USER" "${cur_user:-LHW}"
+        set_env_value "TTS_VPS_ADMIN_PASS" "$cur_pass"
         return 0
     fi
 
@@ -145,32 +182,42 @@ download_with_proxy() {
 }
 
 fetch_app_bundle() {
-    local local_dir
-    local_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-    WORK_DIR=$(mktemp -d)
-    if [ -f "$local_dir/tts-data-vps.tar.gz" ] && [ -f "$local_dir/compose.yaml" ]; then
-        cp -f "$local_dir/compose.yaml" "$APP_DIR/compose.yaml"
-        [ -f "$local_dir/install.sh" ] && cp -f "$local_dir/install.sh" "$APP_DIR/install.sh" && chmod +x "$APP_DIR/install.sh" || true
-        [ -f "$local_dir/VERSION" ] && cp -f "$local_dir/VERSION" "$APP_DIR/VERSION" || true
-        rm -rf "$APP_DIR/app_src"
-        mkdir -p "$APP_DIR/app_src"
-        tar -xzf "$local_dir/tts-data-vps.tar.gz" -C "$APP_DIR/app_src"
-        return 0
+    local local_dir name
+    local_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+    WORK_DIR=$(mktemp -d "$APP_DIR/.stage.XXXXXXXX")
+    cp "${BASH_SOURCE[0]}" "$WORK_DIR/install.sh"
+    chmod 700 "$WORK_DIR/install.sh"
+    if [ "$local_dir" != "$APP_DIR" ] && [ -f "$local_dir/tts-data-vps.tar.gz" ]; then
+        for name in compose.yaml tts-data-vps.tar.gz VERSION; do
+            cp "$local_dir/$name" "$WORK_DIR/$name"
+        done
+    else
+        for name in VERSION compose.yaml tts-data-vps.tar.gz; do
+            download_with_proxy "apps/tts-data-vps/$name" "$WORK_DIR/$name" 180 || die "下载 $name 失败，尚未切换。"
+        done
     fi
-
-    download_with_proxy "apps/tts-data-vps/compose.yaml" "$WORK_DIR/compose.yaml" 60 || die "下载 compose.yaml 失败"
-    download_with_proxy "apps/tts-data-vps/tts-data-vps.tar.gz" "$WORK_DIR/app.tar.gz" 180 || die "下载服务端包失败"
-    download_with_proxy "apps/tts-data-vps/VERSION" "$WORK_DIR/VERSION" 30 || printf '%s\n' "1.0.0" > "$WORK_DIR/VERSION"
-
-    cp -f "$WORK_DIR/compose.yaml" "$APP_DIR/compose.yaml"
-    cp -f "$WORK_DIR/VERSION" "$APP_DIR/VERSION"
-    if [ "${BASH_SOURCE[0]}" != "$APP_DIR/install.sh" ]; then
-        cp -f "${BASH_SOURCE[0]}" "$APP_DIR/install.sh" && chmod +x "$APP_DIR/install.sh" || true
-    fi
-    rm -rf "$APP_DIR/app_src"
-    mkdir -p "$APP_DIR/app_src"
-    tar -xzf "$WORK_DIR/app.tar.gz" -C "$APP_DIR/app_src"
+    python3 - "$WORK_DIR" "$RELEASE_VERSION" "$RELEASE_BUILD" "$PACKAGE_SHA256" "$COMPOSE_SHA256" <<'PY'
+import hashlib, pathlib, re, sys, tarfile
+root = pathlib.Path(sys.argv[1])
+version, build, package_sha, compose_sha = sys.argv[2:]
+if (root / "VERSION").read_text().strip() != version:
+    sys.exit("下载源版本与安装器不一致，尚未切换。")
+for name, digest in (("tts-data-vps.tar.gz", package_sha), ("compose.yaml", compose_sha)):
+    if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
+        sys.exit(name + " 校验失败，可能是旧缓存或下载损坏，尚未切换。")
+with tarfile.open(root / "tts-data-vps.tar.gz", "r:gz") as archive:
+    db = archive.extractfile("server/db.py").read().decode()
+    if not (re.search(r"^APP_VERSION\s*=\s*['\"]" + re.escape(version) + r"['\"]\s*$", db, re.M)
+            and re.search(r"^APP_BUILD\s*=\s*" + build + r"\s*$", db, re.M)):
+        sys.exit("服务端包的版本或构建号不匹配，尚未切换。")
+    for member in archive:
+        path = pathlib.PurePosixPath(member.name)
+        if not member.isfile() or path.is_absolute() or ".." in path.parts:
+            sys.exit("服务端包路径异常。")
+        target = root / "app_src" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(archive.extractfile(member).read())
+PY
 }
 
 sync_admin_into_container() {
@@ -186,9 +233,80 @@ sync_admin_into_container() {
     fi
 }
 
+running_release() {
+    docker exec tts-data-vps python3 -c '
+import json, urllib.request, re
+data = json.load(urllib.request.urlopen("http://127.0.0.1:8767/healthz", timeout=5))
+v, b = data.get("version", "0.0.0"), data.get("build", 0)
+if data.get("ok") is not True or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(v)) or type(b) is not int or b < 0:
+    raise SystemExit(1)
+print(v, b)'
+}
+
+preflight_update() {
+    local mounted current
+    [ -s "$APP_DIR/.env" ] && [ -s "$APP_DIR/compose.yaml" ] && [ -s "$APP_DIR/data/central.sqlite3" ] ||
+        die "未找到原配置或数据库，停止更新。请核对安装目录：$APP_DIR"
+    [ -n "$(env_value TTS_VPS_SECRET)" ] || die "原接入密钥缺失，停止更新，不会自动重置。"
+    mounted=$(docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/data") (eq .Type "bind")}}{{.Source}}{{end}}{{end}}' tts-data-vps)
+    [ "$mounted" = "$APP_DIR/data" ] || die "当前服务的数据卷与安装目录不一致，停止更新。"
+    current=$(running_release) || die "原容器未能正常响应，请先检查服务状态。"
+    python3 - "$current" "$RELEASE_VERSION" "$RELEASE_BUILD" "$(env_value APP_VERSION)" "$(env_value APP_BUILD)" <<'PY'
+import re, sys
+current, version, build, recorded, saved = sys.argv[1:]
+def parts(v): return tuple(map(int, v.split(".")))
+for v, b in (current.split(), (recorded or "0.0.0", saved or "0")):
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v) or not b.isdigit():
+        sys.exit("原版本记录异常，请核对后再更新。")
+    if parts(v) > parts(version) or int(b) > int(build):
+        sys.exit("检测到更高版本或构建，拒绝降级。")
+PY
+    if [ "$current" = "$RELEASE_VERSION $RELEASE_BUILD" ]; then
+        echo "✅ 已是 v$RELEASE_VERSION，构建 $RELEASE_BUILD（容器实测）。"
+        exit 0
+    fi
+}
+
+snapshot_current() {
+    local name
+    SNAPSHOT=$(mktemp -d "$APP_DIR/upgrade-$(date +%Y%m%d-%H%M%S)-XXXXXXXX")
+    for name in .env compose.yaml VERSION install.sh app_src; do
+        if [ -e "$APP_DIR/$name" ]; then cp -a "$APP_DIR/$name" "$SNAPSHOT/$name"; fi
+    done
+    python3 - "$APP_DIR/data/central.sqlite3" "$SNAPSHOT/central.sqlite3" <<'PY'
+import pathlib, sqlite3, sys, time
+from contextlib import closing
+deadline = time.monotonic() + 180
+def limit(*args):
+    if time.monotonic() > deadline:
+        sys.exit("数据库备份超时，尚未切换。")
+uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+with closing(sqlite3.connect(uri, uri=True)) as src, closing(sqlite3.connect(sys.argv[2])) as dst:
+    src.backup(dst, pages=1024, progress=limit)
+    if dst.execute("PRAGMA quick_check").fetchall() != [("ok",)] or not dst.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+        sys.exit("数据库快照校验失败或成员为空，尚未切换。")
+PY
+    echo "已核验数据库快照并保留原配置和程序：$SNAPSHOT"
+}
+
+restore_program() {
+    local name
+    mkdir "$SNAPSHOT/failed" || return 1
+    for name in .env compose.yaml VERSION install.sh app_src; do
+        if [ -e "$APP_DIR/$name" ]; then mv "$APP_DIR/$name" "$SNAPSHOT/failed/$name" || return 1; fi
+        if [ -e "$SNAPSHOT/$name" ]; then cp -a "$SNAPSHOT/$name" "$APP_DIR/$name" || return 1; fi
+    done
+    if [ "$RECREATE_OLD" = 1 ]; then
+        compose -f "$SNAPSHOT/rollback.yaml" up -d --no-build --pull never --no-deps --force-recreate app || return 1
+        wait_healthy || return 1
+        running_release >/dev/null || return 1
+    fi
+    echo "已恢复原程序和配置。数据库未回写。"
+}
+
 wait_healthy() {
     local i
-    for i in $(seq 1 30); do
+    for ((i=0; i<30; i++)); do
         if docker inspect --format '{{.State.Health.Status}}' tts-data-vps 2>/dev/null | grep -q '^healthy$'; then
             return 0
         fi
@@ -197,42 +315,76 @@ wait_healthy() {
     return 1
 }
 
-deploy() {
-    local is_update=0
-    [ -f "$APP_DIR/.env" ] && is_update=1
-    touch "$APP_DIR/.env"
-    chmod 600 "$APP_DIR/.env"
-
-    if [ -z "$(env_value APP_PORT)" ]; then
-        set_env_value "APP_PORT" "$APP_PORT"
-    fi
-    if [ -z "$(env_value TTS_VPS_AUTO_APPROVE)" ]; then
-        set_env_value "TTS_VPS_AUTO_APPROVE" "0"
-    fi
+prepare_install_env() {
+    local APP_DIR="$WORK_DIR"
+    [ -n "$(env_value APP_PORT)" ] || set_env_value "APP_PORT" "$APP_PORT"
+    [ -n "$(env_value TTS_VPS_AUTO_APPROVE)" ] || set_env_value "TTS_VPS_AUTO_APPROVE" "0"
     prompt_initial_secret
     prompt_admin_credentials 0
+}
+
+deploy() {
+    local is_update=0 name actual old_image="" tag="tts-data-vps:$RELEASE_VERSION-b$RELEASE_BUILD"
+    if command -v flock >/dev/null; then
+        exec 9>"$APP_DIR/.deploy.lock"
+        flock -n 9 || die "另一项安装或更新正在运行。"
+    fi
+    unset APP_VERSION APP_BUILD
+    if [ "$1" = --update ] || [ -s "$APP_DIR/data/central.sqlite3" ]; then
+        is_update=1
+        unset APP_PORT APP_BIND_IP TTS_VPS_SECRET TTS_VPS_ADMIN_USER TTS_VPS_ADMIN_PASS TTS_VPS_AUTO_APPROVE
+        if [ "$1" = --install ] && ! docker inspect tts-data-vps >/dev/null 2>&1; then
+            [ -s "$APP_DIR/.env" ] && [ -n "$(env_value TTS_VPS_SECRET)" ] || die "旧数据缺少原配置，停止重装。"
+        else
+            preflight_update
+            old_image=$(docker inspect --format '{{.Image}}' tts-data-vps)
+        fi
+    elif docker inspect tts-data-vps >/dev/null 2>&1; then
+        die "已有同名容器，但安装目录没有原数据库，请检查路径。"
+    fi
+    echo "==> 目标 v$RELEASE_VERSION，构建 $RELEASE_BUILD。正在校验发布包..."
     fetch_app_bundle
-
-    local ver
-    ver="$(head -n 1 "$APP_DIR/VERSION" 2>/dev/null || echo '1.0.0')"
-    set_env_value "APP_VERSION" "$ver"
-
-    echo "==> 正在构建并启动 TTS DATA 运营中心容器..."
-    compose build --pull
-    compose up -d --remove-orphans
+    if [ -f "$APP_DIR/.env" ]; then cp "$APP_DIR/.env" "$WORK_DIR/.env"; fi
+    touch "$WORK_DIR/.env"
+    chmod 600 "$WORK_DIR/.env"
+    if [ "$is_update" -eq 0 ]; then
+        prepare_install_env
+    fi
+    APP_DIR="$WORK_DIR" set_env_value APP_VERSION "$RELEASE_VERSION"
+    APP_DIR="$WORK_DIR" set_env_value APP_BUILD "$RELEASE_BUILD"
+    APP_DIR="$WORK_DIR" compose config -q
+    echo "==> 构建镜像 $tag ..."
+    APP_DIR="$WORK_DIR" compose build app
+    docker image inspect "$tag" >/dev/null
+    if [ "$is_update" -eq 1 ]; then
+        snapshot_current
+        if [ -n "$old_image" ]; then
+            docker image tag "$old_image" "tts-data-vps:${SNAPSHOT##*/}"
+            printf '%s\n' "$old_image" > "$SNAPSHOT/image-id"
+            printf 'services:\n  app:\n    image: tts-data-vps:%s\n' "${SNAPSHOT##*/}" > "$SNAPSHOT/rollback.yaml"
+        fi
+        RESTORE_ON_EXIT=1
+    fi
+    mkdir -p "$APP_DIR/data" "$APP_DIR/backups"
+    if [ -e "$APP_DIR/app_src" ]; then mv "$APP_DIR/app_src" "$WORK_DIR/previous_src"; fi
+    for name in app_src compose.yaml VERSION install.sh .env; do
+        mv -f "$WORK_DIR/$name" "$APP_DIR/$name"
+    done
+    if [ -n "$old_image" ]; then RECREATE_OLD=1; fi
+    compose up -d --no-build --pull never --no-deps --force-recreate app
     wait_healthy || die "服务启动超时，请检查: docker logs tts-data-vps"
-    sync_admin_into_container "--if-empty"
-
-    docker image prune -f >/dev/null 2>&1 || true
-
+    actual=$(running_release) || die "容器健康接口无法读取。"
+    [ "$actual" = "$RELEASE_VERSION $RELEASE_BUILD" ] || die "容器实际版本与目标不符：$actual，拒绝报成功。"
+    if [ "$is_update" -eq 0 ]; then sync_admin_into_container "--if-empty"; fi
+    RESTORE_ON_EXIT=0
     echo ""
     if [ "$is_update" -eq 1 ]; then
-        echo "✅ TTS DATA 运营中心已更新至 v$ver（全部账号、店铺数据、违规与域名均已保留）！"
+        echo "✅ TTS DATA 运营中心已更新至 v$RELEASE_VERSION，构建 $RELEASE_BUILD（容器实测通过）。"
     else
-        echo "✅ TTS DATA 运营中心安装成功！"
+        echo "✅ TTS DATA 运营中心安装成功：v$RELEASE_VERSION，构建 $RELEASE_BUILD（容器实测通过）。"
+        echo "   超级管理员账号 : $(env_value TTS_VPS_ADMIN_USER)"
+        echo "   共享接入密钥   : $(env_value TTS_VPS_SECRET)"
     fi
-    echo "   超级管理员账号 : $(env_value TTS_VPS_ADMIN_USER)"
-    echo "   共享接入密钥   : $(env_value TTS_VPS_SECRET)"
 }
 
 manage_admin_account() {
@@ -247,7 +399,7 @@ rotate_secret() {
     local cur inp
     cur="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9_-' | head -c 36)"
     echo "当前共享接入密钥: $(env_value TTS_VPS_SECRET)"
-    read -r -e -p "输入新接入密钥（至少12位，回车自动生成）[${cur}]: " inp
+    read -r -e -p "输入新接入密钥（至少12位，回车自动生成）[${cur}]: " inp || inp=""
     cur="${inp:-$cur}"
     [ "${#cur}" -ge 12 ] || die "密钥至少需要 12 个字符"
     set_env_value "TTS_VPS_SECRET" "$cur"
@@ -297,7 +449,7 @@ main() {
     done
     require_runtime
     case "$ACTION" in
-        --install|--update) deploy ;;
+        --install|--update) deploy "$ACTION" ;;
         --admin-account) manage_admin_account ;;
         --rotate-secret) rotate_secret ;;
         --toggle-auto-approve) toggle_auto_approve ;;
